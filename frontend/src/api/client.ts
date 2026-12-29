@@ -182,6 +182,7 @@ export interface PlaylistItem {
   id: number
   name: string
   description: string
+  is_focus_default: boolean
   is_rest_default: boolean
   tracks: TrackItem[]
 }

@@ -2,24 +2,31 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { apiRequest, buildStreamUrl, PlaylistItem, TrackItem } from '../api/client'
 import { useAuth } from './AuthContext'
 
+export type PlayMode = 'order' | 'loop_one' | 'shuffle'
+
 interface MusicContextValue {
   playlists: PlaylistItem[]
   currentPlaylistId: number | null
   currentTrack: TrackItem | null
   playing: boolean
+  playMode: PlayMode
   volume: number
   currentTime: number
   duration: number
   errorMsg: string
   refreshPlaylists: () => Promise<void>
   selectPlaylist: (playlistId: number) => void
+  setPlaylistRole: (playlistId: number, role: 'focus' | 'rest') => Promise<void>
   playTrack: (track: TrackItem) => void
   togglePlay: () => void
   playNext: () => void
   playPrev: () => void
+  cyclePlayMode: () => void
   seekTo: (sec: number) => void
   setVolume: (val: number) => void
+  switchToFocusDefault: () => void
   switchToRestDefault: () => void
+  playChime: () => void
 }
 
 const MusicContext = createContext<MusicContextValue | null>(null)
@@ -30,6 +37,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const [currentPlaylistId, setCurrentPlaylistId] = useState<number | null>(null)
   const [currentTrack, setCurrentTrack] = useState<TrackItem | null>(null)
   const [playing, setPlaying] = useState(false)
+  const [playMode, setPlayMode] = useState<PlayMode>('order')
   const [volume, setVolumeState] = useState(0.6)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -54,10 +62,40 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     noiseGainRef.current = null
   }, [])
 
+  const playChime = useCallback(() => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    try {
+      const ctx = new AudioCtx()
+      const notes = [523.25, 659.25] // C5 -> E5 温和提示和弦
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator()
+        const gain = ctx.createGain()
+        osc.type = 'sine'
+        osc.frequency.value = freq
+        const start = ctx.currentTime + idx * 0.14
+        gain.gain.setValueAtTime(0.001, start)
+        gain.gain.exponentialRampToValueAtTime(0.12, start + 0.04)
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.45)
+        osc.connect(gain)
+        gain.connect(ctx.destination)
+        osc.start(start)
+        osc.stop(start + 0.46)
+      })
+      window.setTimeout(() => ctx.close().catch(() => {}), 1000)
+    } catch {
+      // ignore
+    }
+  }, [])
+
   const startBuiltinNoise = useCallback(
     (kindUrl: string, vol: number) => {
       stopBuiltinNoise()
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
         setErrorMsg('当前浏览器不支持 Web Audio 白噪音合成')
         return
@@ -67,7 +105,6 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate)
       const data = buffer.getChannelData(0)
 
-      // 粉红/雨声/微风平滑噪声合成
       let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0
       for (let i = 0; i < bufferSize; i++) {
         const white = Math.random() * 2 - 1
@@ -112,7 +149,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       const res = await apiRequest<{ items: PlaylistItem[] }>('/api/music/playlists')
       setPlaylists(res.items)
       if (res.items.length > 0 && currentPlaylistId === null) {
-        const def = res.items.find((p) => p.is_rest_default) || res.items[0]
+        const def = res.items.find((p) => p.is_focus_default) || res.items[0]
         setCurrentPlaylistId(def.id)
         if (!currentTrack && def.tracks.length > 0) {
           setCurrentTrack(def.tracks[0])
@@ -190,10 +227,20 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
 
   const playNext = useCallback(() => {
     if (currentTracks.length === 0) return
+    if (playMode === 'loop_one' && currentTrack) {
+      playTrack(currentTrack)
+      return
+    }
+    if (playMode === 'shuffle' && currentTracks.length > 1) {
+      const candidates = currentTracks.filter((t) => t.id !== currentTrack?.id)
+      const picked = candidates[Math.floor(Math.random() * candidates.length)]
+      playTrack(picked)
+      return
+    }
     const idx = currentTracks.findIndex((t) => t.id === currentTrack?.id)
     const next = currentTracks[(idx + 1) % currentTracks.length]
     playTrack(next)
-  }, [currentTrack, currentTracks, playTrack])
+  }, [currentTrack, currentTracks, playMode, playTrack])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -224,6 +271,10 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  const cyclePlayMode = () => {
+    setPlayMode((m) => (m === 'order' ? 'loop_one' : m === 'loop_one' ? 'shuffle' : 'order'))
+  }
+
   const seekTo = (sec: number) => {
     if (audioRef.current && currentTrack?.source_type !== 'builtin_noise') {
       audioRef.current.currentTime = sec
@@ -242,12 +293,30 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     setCurrentPlaylistId(playlistId)
   }
 
-  const switchToRestDefault = () => {
-    const restPl = playlists.find((p) => p.is_rest_default) || playlists[0]
+  const setPlaylistRole = async (playlistId: number, role: 'focus' | 'rest') => {
+    await apiRequest(`/api/music/playlists/${playlistId}/role`, {
+      method: 'PUT',
+      body: JSON.stringify({ role }),
+    })
+    await refreshPlaylists()
+  }
+
+  const switchToFocusDefault = useCallback(() => {
+    const focusPl = playlists.find((p) => p.is_focus_default && p.tracks.length > 0) || playlists[0]
+    if (focusPl && focusPl.tracks.length > 0) {
+      playTrack(focusPl.tracks[0])
+    }
+  }, [playlists, playTrack])
+
+  const switchToRestDefault = useCallback(() => {
+    const restPl =
+      playlists.find((p) => p.is_rest_default && p.tracks.length > 0) ||
+      playlists.find((p) => !p.is_focus_default && p.tracks.length > 0) ||
+      playlists[0]
     if (restPl && restPl.tracks.length > 0) {
       playTrack(restPl.tracks[0])
     }
-  }
+  }, [playlists, playTrack])
 
   return (
     <MusicContext.Provider
@@ -256,19 +325,24 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         currentPlaylistId,
         currentTrack,
         playing,
+        playMode,
         volume,
         currentTime,
         duration,
         errorMsg,
         refreshPlaylists,
         selectPlaylist,
+        setPlaylistRole,
         playTrack,
         togglePlay,
         playNext,
         playPrev,
+        cyclePlayMode,
         seekTo,
         setVolume,
+        switchToFocusDefault,
         switchToRestDefault,
+        playChime,
       }}
     >
       {children}

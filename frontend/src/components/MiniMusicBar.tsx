@@ -1,4 +1,4 @@
-import { Music, Pause, Play, SkipBack, SkipForward, Volume2 } from 'lucide-react'
+import { Music, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2 } from 'lucide-react'
 import { useMusic } from '../contexts/MusicContext'
 
 function formatTime(sec: number): string {
@@ -14,6 +14,7 @@ export function MiniMusicBar() {
     currentPlaylistId,
     currentTrack,
     playing,
+    playMode,
     volume,
     currentTime,
     duration,
@@ -22,6 +23,7 @@ export function MiniMusicBar() {
     togglePlay,
     playNext,
     playPrev,
+    cyclePlayMode,
     seekTo,
     setVolume,
   } = useMusic()
@@ -81,6 +83,25 @@ export function MiniMusicBar() {
               title="下一首"
             >
               <SkipForward className="h-4 w-4" />
+            </button>
+            <button
+              onClick={cyclePlayMode}
+              className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100"
+              title={
+                playMode === 'order'
+                  ? '顺序循环（点击切单曲循环）'
+                  : playMode === 'loop_one'
+                    ? '单曲循环（点击切随机播放）'
+                    : '随机播放（点击切顺序播放）'
+              }
+            >
+              {playMode === 'loop_one' ? (
+                <Repeat1 className="h-4 w-4 text-brand-600" />
+              ) : playMode === 'shuffle' ? (
+                <Shuffle className="h-4 w-4 text-brand-600" />
+              ) : (
+                <Repeat className="h-4 w-4" />
+              )}
             </button>
           </div>
 

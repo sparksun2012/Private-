@@ -21,7 +21,12 @@ ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".webm"}
 class PlaylistCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     description: str = ""
+    is_focus_default: bool = False
     is_rest_default: bool = False
+
+
+class PlaylistRoleUpdate(BaseModel):
+    role: str = Field(..., pattern="^(focus|rest)$")
 
 
 class StreamTrackCreate(BaseModel):
@@ -34,7 +39,9 @@ class StreamTrackCreate(BaseModel):
 @router.get("/playlists")
 def list_playlists() -> dict:
     with get_db() as conn:
-        pls = conn.execute("SELECT * FROM playlists ORDER BY is_rest_default DESC, id ASC").fetchall()
+        pls = conn.execute(
+            "SELECT * FROM playlists ORDER BY is_focus_default DESC, is_rest_default DESC, id ASC"
+        ).fetchall()
         tracks = conn.execute("SELECT * FROM tracks ORDER BY sort_order ASC, id ASC").fetchall()
     by_pl: dict[int, list[dict]] = {}
     for t in tracks:
@@ -43,6 +50,7 @@ def list_playlists() -> dict:
     items = []
     for p in pls:
         pd = dict(p)
+        pd["is_focus_default"] = bool(pd.get("is_focus_default", 0))
         pd["is_rest_default"] = bool(pd["is_rest_default"])
         pd["tracks"] = by_pl.get(pd["id"], [])
         items.append(pd)
@@ -53,16 +61,39 @@ def list_playlists() -> dict:
 def create_playlist(body: PlaylistCreate) -> dict:
     now = utc_now_iso()
     with get_db() as conn:
+        if body.is_focus_default:
+            conn.execute("UPDATE playlists SET is_focus_default = 0")
         if body.is_rest_default:
             conn.execute("UPDATE playlists SET is_rest_default = 0")
         cur = conn.execute(
-            "INSERT INTO playlists(name, description, is_rest_default, created_at) VALUES (?, ?, ?, ?)",
-            (body.name.strip(), body.description, 1 if body.is_rest_default else 0, now),
+            "INSERT INTO playlists(name, description, is_focus_default, is_rest_default, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                body.name.strip(),
+                body.description,
+                1 if body.is_focus_default else 0,
+                1 if body.is_rest_default else 0,
+                now,
+            ),
         )
         row = conn.execute("SELECT * FROM playlists WHERE id = ?", (cur.lastrowid,)).fetchone()
     d = dict(row)
+    d["is_focus_default"] = bool(d.get("is_focus_default", 0))
+    d["is_rest_default"] = bool(d["is_rest_default"])
     d["tracks"] = []
     return {"item": d}
+
+
+@router.put("/playlists/{playlist_id}/role")
+def set_playlist_role(playlist_id: int, body: PlaylistRoleUpdate) -> dict:
+    """将指定歌单设为专注默认或休息默认歌单。"""
+    col = "is_focus_default" if body.role == "focus" else "is_rest_default"
+    with get_db() as conn:
+        exists = conn.execute("SELECT id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="歌单不存在")
+        conn.execute(f"UPDATE playlists SET {col} = 0")
+        conn.execute(f"UPDATE playlists SET {col} = 1 WHERE id = ?", (playlist_id,))
+    return {"ok": True, "playlist_id": playlist_id, "role": body.role}
 
 
 @router.delete("/playlists/{playlist_id}")

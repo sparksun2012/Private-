@@ -198,6 +198,24 @@ def test_music_playlist_and_range_streaming(client: TestClient):
     assert stream_res.headers["content-range"].startswith("bytes 0-99/")
     assert len(stream_res.content) == 100
 
+    # 新建第二个歌单并切换专注/休息默认角色
+    pl2 = client.post(
+        "/api/music/playlists",
+        headers=headers,
+        json={"name": "华语主打休息歌单"},
+    ).json()["item"]
+    role_res = client.put(
+        f"/api/music/playlists/{pl2['id']}/role",
+        headers=headers,
+        json={"role": "rest"},
+    )
+    assert role_res.status_code == 200
+    pls_after = client.get("/api/music/playlists", headers=headers).json()["items"]
+    by_id = {p["id"]: p for p in pls_after}
+    assert by_id[pl2["id"]]["is_rest_default"] is True
+    assert by_id[pl_id]["is_rest_default"] is False
+    assert by_id[pl_id]["is_focus_default"] is True
+
 
 def test_ai_provider_masking_and_helpers(client: TestClient):
     headers = _auth_headers(client)

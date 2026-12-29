@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS playlists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    is_focus_default INTEGER NOT NULL DEFAULT 0,
     is_rest_default INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -266,6 +267,23 @@ def init_db() -> None:
 
     with get_db() as conn:
         conn.executescript(SCHEMA_SQL)
+
+        # 向后兼容升级：为已有旧库 playlists 表补充 is_focus_default 列
+        pl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(playlists)").fetchall()}
+        if "is_focus_default" not in pl_cols:
+            conn.execute(
+                "ALTER TABLE playlists ADD COLUMN is_focus_default INTEGER NOT NULL DEFAULT 0"
+            )
+        has_focus = conn.execute(
+            "SELECT COUNT(*) AS c FROM playlists WHERE is_focus_default = 1"
+        ).fetchone()["c"]
+        if has_focus == 0:
+            first_pl = conn.execute("SELECT id FROM playlists ORDER BY id ASC LIMIT 1").fetchone()
+            if first_pl:
+                conn.execute(
+                    "UPDATE playlists SET is_focus_default = 1 WHERE id = ?",
+                    (first_pl["id"],),
+                )
 
         # 若通过环境变量提供了 APP_PASSWORD 且数据库尚未初始化口令，则写入初始哈希
         if settings.app_password_env:
@@ -316,7 +334,7 @@ def init_db() -> None:
         existing_pl = conn.execute("SELECT COUNT(*) AS c FROM playlists").fetchone()["c"]
         if existing_pl == 0:
             cur = conn.execute(
-                "INSERT INTO playlists(name, description, is_rest_default, created_at) VALUES (?, ?, 1, ?)",
+                "INSERT INTO playlists(name, description, is_focus_default, is_rest_default, created_at) VALUES (?, ?, 1, 1, ?)",
                 ("专注与休息默认歌单", "含纯代码生成白噪音，支持上传本地 MP3/M4A 或添加合法在线音频流", now),
             )
             pl_id = cur.lastrowid

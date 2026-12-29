@@ -8,10 +8,12 @@ import {
   Languages,
   LogOut,
   Menu,
+  Music,
   Pause,
   Play,
   RotateCcw,
   Settings,
+  SkipForward,
   Timer,
   X,
 } from 'lucide-react'
@@ -33,26 +35,28 @@ const NAV_ITEMS = [
 export function Layout({ children }: { children: React.ReactNode }) {
   const { logout } = useAuth()
   const { setOpen } = useTutor()
-  const { switchToRestDefault } = useMusic()
+  const { playing, switchToFocusDefault, switchToRestDefault, playChime } = useMusic()
   const [mobileMenu, setMobileMenu] = useState(false)
 
-  // 全局番茄专注/休息计时器
+  // 全局番茄专注/休息计时器与歌单双轨联动
   const [pomoPhase, setPomoPhase] = useState<'focus' | 'break'>('focus')
   const [pomoRunning, setPomoRunning] = useState(false)
   const [pomoSec, setPomoSec] = useState(25 * 60)
+  const [linkPlaylist, setLinkPlaylist] = useState(true)
 
   useEffect(() => {
     if (!pomoRunning) return
     const timer = window.setInterval(() => {
       setPomoSec((prev) => {
         if (prev <= 1) {
-          setPomoRunning(false)
+          playChime()
           if (pomoPhase === 'focus') {
             setPomoPhase('break')
-            switchToRestDefault()
+            if (linkPlaylist) switchToRestDefault()
             return 5 * 60
           } else {
             setPomoPhase('focus')
+            if (linkPlaylist) switchToFocusDefault()
             return 25 * 60
           }
         }
@@ -60,7 +64,26 @@ export function Layout({ children }: { children: React.ReactNode }) {
       })
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [pomoRunning, pomoPhase, switchToRestDefault])
+  }, [pomoRunning, pomoPhase, linkPlaylist, switchToFocusDefault, switchToRestDefault, playChime])
+
+  const handleTogglePomo = () => {
+    const nextRun = !pomoRunning
+    setPomoRunning(nextRun)
+    if (nextRun && linkPlaylist && !playing) {
+      if (pomoPhase === 'focus') switchToFocusDefault()
+      else switchToRestDefault()
+    }
+  }
+
+  const handleSwitchPhaseNow = () => {
+    const nextPhase = pomoPhase === 'focus' ? 'break' : 'focus'
+    setPomoPhase(nextPhase)
+    setPomoSec(nextPhase === 'focus' ? 25 * 60 : 5 * 60)
+    if (linkPlaylist) {
+      if (nextPhase === 'focus') switchToFocusDefault()
+      else switchToRestDefault()
+    }
+  }
 
   const mm = String(Math.floor(pomoSec / 60)).padStart(2, '0')
   const ss = String(pomoSec % 60).padStart(2, '0')
@@ -147,11 +170,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 {pomoPhase === 'focus' ? '专注' : '休息'} {mm}:{ss}
               </span>
               <button
-                onClick={() => setPomoRunning((r) => !r)}
+                onClick={handleTogglePomo}
                 className="rounded p-0.5 text-slate-600 hover:bg-slate-200"
-                title={pomoRunning ? '暂停计时' : '开始专注'}
+                title={pomoRunning ? '暂停计时' : '开始计时'}
               >
                 {pomoRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                onClick={handleSwitchPhaseNow}
+                className="rounded p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-700"
+                title={pomoPhase === 'focus' ? '立即切入休息与休息歌单' : '立即切回专注与白噪音'}
+              >
+                <SkipForward className="h-3.5 w-3.5" />
               </button>
               <button
                 onClick={() => {
@@ -163,6 +193,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 title="重置番茄钟"
               >
                 <RotateCcw className="h-3 w-3" />
+              </button>
+              <button
+                onClick={() => setLinkPlaylist((v) => !v)}
+                className={`hidden items-center gap-1 rounded-full px-2 py-0.5 text-[11px] sm:inline-flex ${
+                  linkPlaylist ? 'bg-brand-50 text-brand-700' : 'text-slate-400'
+                }`}
+                title="开启后：专注自动切白噪音，休息自动切休息歌单"
+              >
+                <Music className="h-3 w-3" />
+                {linkPlaylist ? '联动歌单' : '独立播放'}
               </button>
             </div>
           </div>

@@ -5,7 +5,7 @@ import { ThemeSwitcher } from '../components/ThemeSwitcher'
 import { useMusic } from '../contexts/MusicContext'
 
 export function SettingsPage() {
-  const { playlists, refreshPlaylists, playTrack } = useMusic()
+  const { playlists, refreshPlaylists, playTrack, setPlaylistRole } = useMusic()
 
   // AI 模型状态
   const [presets, setPresets] = useState<AIPreset[]>([])
@@ -400,28 +400,62 @@ export function SettingsPage() {
               <div
                 key={pl.id}
                 onClick={() => setSelectedPlId(pl.id)}
-                className={`flex cursor-pointer items-center justify-between rounded-xl px-3.5 py-2.5 text-xs ${
+                className={`cursor-pointer rounded-xl px-3.5 py-2.5 text-xs ${
                   selectedPlId === pl.id
                     ? 'bg-brand-50 font-semibold text-brand-700 ring-1 ring-brand-200'
                     : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                <span>
-                  {pl.name} ({pl.tracks.length} 首)
-                </span>
-                {!pl.is_rest_default && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    {pl.name} ({pl.tracks.length} 首)
+                  </span>
+                  {!pl.is_rest_default && !pl.is_focus_default && (
+                    <button
+                      onClick={async (e) => {
+                        e.stopPropagation()
+                        await apiRequest(`/api/music/playlists/${pl.id}`, { method: 'DELETE' })
+                        setSelectedPlId(null)
+                        refreshPlaylists()
+                      }}
+                      className="shrink-0 text-slate-400 hover:text-rose-600"
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+                <div className="mt-1.5 flex flex-wrap gap-1.5 font-normal">
                   <button
+                    type="button"
                     onClick={async (e) => {
                       e.stopPropagation()
-                      await apiRequest(`/api/music/playlists/${pl.id}`, { method: 'DELETE' })
-                      setSelectedPlId(null)
-                      refreshPlaylists()
+                      await setPlaylistRole(pl.id, 'focus')
+                      setMsg(`已将「${pl.name}」设为专注期默认歌单`)
                     }}
-                    className="text-slate-400 hover:text-rose-600"
+                    className={`rounded px-2 py-0.5 text-[10px] ${
+                      pl.is_focus_default
+                        ? 'bg-brand-600 text-white'
+                        : 'bg-white text-slate-500 ring-1 ring-slate-200 hover:text-slate-800'
+                    }`}
                   >
-                    删除
+                    {pl.is_focus_default ? '✓ 专注默认' : '设为专注'}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={async (e) => {
+                      e.stopPropagation()
+                      await setPlaylistRole(pl.id, 'rest')
+                      setMsg(`已将「${pl.name}」设为休息期默认歌单`)
+                    }}
+                    className={`rounded px-2 py-0.5 text-[10px] ${
+                      pl.is_rest_default
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-white text-slate-500 ring-1 ring-slate-200 hover:text-slate-800'
+                    }`}
+                  >
+                    {pl.is_rest_default ? '✓ 休息默认' : '设为休息'}
+                  </button>
+                </div>
               </div>
             ))}
 
