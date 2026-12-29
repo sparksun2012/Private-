@@ -216,7 +216,7 @@ async def import_vocab_file(
     also_add_to_dict: bool = Form(default=True),
 ) -> dict:
     """支持上传 CSV / TXT 词书或生词清单批量入库（自动对齐内置离线词典释义）。"""
-    raw = (await file.read()).decode("utf-8", errors="replace")
+    raw = (await file.read()).decode("utf-8-sig", errors="replace")
     if not raw.strip():
         raise HTTPException(status_code=400, detail="上传词书文件为空")
 
@@ -225,10 +225,10 @@ async def import_vocab_file(
 
     if fname.endswith(".csv"):
         reader = csv.DictReader(io.StringIO(raw))
-        fieldnames = [f.lower() for f in (reader.fieldnames or [])]
+        fieldnames = [f.strip().lstrip("\ufeff").lower() for f in (reader.fieldnames or [])]
         if fieldnames and any(k in fieldnames for k in ("word", "单词")):
             for row in reader:
-                norm = {k.lower(): (v or "").strip() for k, v in row.items() if k}
+                norm = {k.strip().lstrip("\ufeff").lower(): (v or "").strip() for k, v in row.items() if k}
                 w = norm.get("word") or norm.get("单词") or ""
                 ph = norm.get("phonetic") or norm.get("音标") or ""
                 m = norm.get("meaning") or norm.get("translation") or norm.get("释义") or ""

@@ -172,6 +172,20 @@ def test_vocab_dict_lookup_review_and_supervision(client: TestClient):
     assert stats["today"]["new_count"] == 1
     assert stats["streak_days"] >= 1
 
+    # 验证 UTF-8 BOM CSV 词书导入不将表头 word 误当成生词
+    tpl = client.get("/api/vocab/template.csv", headers=headers).content
+    imp_v = client.post(
+        "/api/vocab/import",
+        headers=headers,
+        data={"source_tag": "BOM测试"},
+        files={"file": ("tpl.csv", tpl, "text/csv")},
+    )
+    assert imp_v.status_code == 200
+    assert imp_v.json()["total_parsed"] == 2
+    words_now = [w["word"] for w in client.get("/api/vocab/words", headers=headers).json()["items"]]
+    assert "word" not in words_now
+    assert "scrutiny" in words_now
+
 
 def test_music_playlist_and_range_streaming(client: TestClient):
     headers = _auth_headers(client)
