@@ -30,7 +30,15 @@ git push -u origin main
 
 **原理**：Tailscale 个人版永久免费，为你的家用主机/NAS 和手机/平板组建一张虚拟加密局域网，无需公网 IP、无需买域名，也无需在公网暴露端口。
 
-#### 场景 1：直接用当前 Windows 电脑作私有云主机
+#### 场景 1：直接用当前 Windows 电脑作私有云主机（一键配置）
+在项目根目录运行我们预置的自动化脚本，可自动完成**开机无黑框后台自启、每日凌晨热备份、放行 8000 防火墙端口及拉起官方 Tailscale 安装**：
+
+```powershell
+cd "d:\个人文档\霁岫E-Learning工作台"
+.\deploy\setup_windows_private_cloud.ps1
+```
+
+若手动操作分步方式：
 1. 在这台 Windows 电脑和你的手机/平板/办公电脑上安装 **Tailscale** 并登录同一账号。
 2. 在电脑运行工作台并开启局域网/组网监听：
    ```powershell
