@@ -1,0 +1,36 @@
+services:
+  jixiu-elearning:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: jixiu-elearning
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DATA_DIR=/app/data
+      - APP_PASSWORD=${APP_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-}
+    volumes:
+      # 持久化工作台数据（请将本地配好 Gemini 的 data 目录拷贝到此挂载点）
+      - ../data:/app/data
+      # 如在 NAS 上挂载大体积电子书库或本地歌单，可取消下方注释：
+      # - /vol1/1000/Books:/app/data/external_materials:ro
+      # - /vol1/1000/Music:/app/data/music
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # 可选：若无公网 IP 且希望免客户端通过自有域名 HTTPS 访问，可启用 Cloudflare Tunnel：
+  # 启动命令：docker compose -f deploy/nas-docker-compose.yml --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: jixiu-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - jixiu-elearning

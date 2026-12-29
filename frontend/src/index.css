@@ -1,0 +1,264 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 1. 默认推荐：晨曦纸墨 · 暖调书房风 */
+:root,
+[data-theme='paper'] {
+  --jx-bg: 247 244 236;
+  --jx-surface: 255 255 255;
+  --jx-surface-muted: 242 238 228;
+  --jx-border: 229 222 208;
+  --jx-text: 39 36 30;
+  --jx-text-muted: 112 105 94;
+  --jx-accent: 15 118 110;
+  --jx-accent-hover: 17 94 89;
+  --jx-accent-soft: 230 245 242;
+  --jx-accent-ring: 178 223 216;
+  --jx-accent-ink: 13 88 82;
+  --jx-radius-card: 1rem;
+  --jx-shadow-card: 0 2px 10px -2px rgba(68, 56, 36, 0.06);
+  color-scheme: light;
+}
+
+/* 2. Obsidian 深邃星夜 · 极客暗色风 */
+[data-theme='obsidian'] {
+  --jx-bg: 14 17 23;
+  --jx-surface: 23 28 38;
+  --jx-surface-muted: 32 39 52;
+  --jx-border: 48 58 76;
+  --jx-text: 232 236 244;
+  --jx-text-muted: 148 160 182;
+  --jx-accent: 139 92 246;
+  --jx-accent-hover: 124 58 237;
+  --jx-accent-soft: 49 38 82;
+  --jx-accent-ring: 88 68 148;
+  --jx-accent-ink: 216 198 255;
+  --jx-radius-card: 1rem;
+  --jx-shadow-card: 0 4px 20px -4px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+
+/* 3. 莫兰迪鼠尾草 · 清新护眼风 */
+[data-theme='sage'] {
+  --jx-bg: 238 243 239;
+  --jx-surface: 252 253 252;
+  --jx-surface-muted: 229 237 231;
+  --jx-border: 207 220 211;
+  --jx-text: 31 46 38;
+  --jx-text-muted: 94 114 103;
+  --jx-accent: 47 111 78;
+  --jx-accent-hover: 36 88 62;
+  --jx-accent-soft: 226 242 233;
+  --jx-accent-ring: 174 214 190;
+  --jx-accent-ink: 29 77 52;
+  --jx-radius-card: 1.125rem;
+  --jx-shadow-card: 0 2px 12px -2px rgba(28, 56, 42, 0.06);
+  color-scheme: light;
+}
+
+/* 4. Swiss 极简学术 · 高对比效率风 */
+[data-theme='swiss'] {
+  --jx-bg: 244 246 250;
+  --jx-surface: 255 255 255;
+  --jx-surface-muted: 238 241 247;
+  --jx-border: 217 222 232;
+  --jx-text: 15 23 42;
+  --jx-text-muted: 100 116 139;
+  --jx-accent: 37 99 235;
+  --jx-accent-hover: 29 78 216;
+  --jx-accent-soft: 239 246 255;
+  --jx-accent-ring: 191 219 254;
+  --jx-accent-ink: 29 78 216;
+  --jx-radius-card: 0.625rem;
+  --jx-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
+  color-scheme: light;
+}
+
+@layer base {
+  body {
+    background-color: rgb(var(--jx-bg));
+    color: rgb(var(--jx-text));
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  input,
+  textarea,
+  select {
+    background-color: rgb(var(--jx-surface));
+    color: rgb(var(--jx-text));
+    border-color: rgb(var(--jx-border));
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: rgb(var(--jx-text-muted));
+  }
+}
+
+/* 暗黑模式下平滑适配未完全替换的基础中性色工具类 */
+[data-theme='obsidian'] .bg-white {
+  background-color: rgb(var(--jx-surface)) !important;
+}
+[data-theme='obsidian'] .bg-white\/95,
+[data-theme='obsidian'] .bg-white\/90 {
+  background-color: rgba(23, 28, 38, 0.94) !important;
+}
+[data-theme='obsidian'] .bg-slate-50,
+[data-theme='obsidian'] .bg-slate-100 {
+  background-color: rgb(var(--jx-surface-muted)) !important;
+}
+[data-theme='obsidian'] .border-slate-200,
+[data-theme='obsidian'] .border-slate-100 {
+  border-color: rgb(var(--jx-border)) !important;
+}
+[data-theme='obsidian'] .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgb(var(--jx-border)) !important;
+}
+[data-theme='obsidian'] .text-slate-900,
+[data-theme='obsidian'] .text-slate-800 {
+  color: rgb(var(--jx-text)) !important;
+}
+[data-theme='obsidian'] .text-slate-700,
+[data-theme='obsidian'] .text-slate-600 {
+  color: rgb(202 210 225) !important;
+}
+[data-theme='obsidian'] .text-slate-500,
+[data-theme='obsidian'] .text-slate-400 {
+  color: rgb(var(--jx-text-muted)) !important;
+}
+[data-theme='obsidian'] .bg-slate-900 {
+  background-color: rgb(var(--jx-accent)) !important;
+}
+[data-theme='obsidian'] .hover\:bg-slate-50:hover,
+[data-theme='obsidian'] .hover\:bg-slate-100:hover {
+  background-color: rgb(42 50 68) !important;
+}
+[data-theme='obsidian'] .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+[data-theme='obsidian'] .text-emerald-900,
+[data-theme='obsidian'] .text-emerald-800,
+[data-theme='obsidian'] .text-emerald-700 {
+  color: #6ee7b7 !important;
+}
+[data-theme='obsidian'] .bg-indigo-50,
+[data-theme='obsidian'] .bg-indigo-50\/70 {
+  background-color: rgba(99, 102, 241, 0.15) !important;
+}
+[data-theme='obsidian'] .text-indigo-900,
+[data-theme='obsidian'] .text-indigo-800,
+[data-theme='obsidian'] .text-indigo-700 {
+  color: #c7d2fe !important;
+}
+[data-theme='obsidian'] .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+[data-theme='obsidian'] .text-amber-800,
+[data-theme='obsidian'] .text-amber-700 {
+  color: #fcd34d !important;
+}
+[data-theme='obsidian'] .bg-rose-50 {
+  background-color: rgba(244, 63, 94, 0.15) !important;
+}
+[data-theme='obsidian'] .text-rose-700 {
+  color: #fda4af !important;
+}
+[data-theme='obsidian'] .bg-orange-50 {
+  background-color: rgba(249, 115, 22, 0.16) !important;
+}
+[data-theme='obsidian'] .text-orange-700 {
+  color: #fdba74 !important;
+}
+
+/* 卡片语义统一质感增强（Paper / Sage / Swiss） */
+[data-theme='paper'] .bg-white,
+[data-theme='sage'] .bg-white,
+[data-theme='swiss'] .bg-white {
+  background-color: rgb(var(--jx-surface));
+}
+[data-theme='paper'] .border-slate-200,
+[data-theme='sage'] .border-slate-200,
+[data-theme='swiss'] .border-slate-200 {
+  border-color: rgb(var(--jx-border));
+}
+[data-theme='paper'] .bg-slate-50,
+[data-theme='sage'] .bg-slate-50,
+[data-theme='swiss'] .bg-slate-50 {
+  background-color: rgb(var(--jx-surface-muted));
+}
+[data-theme='paper'] .text-slate-900,
+[data-theme='sage'] .text-slate-900,
+[data-theme='swiss'] .text-slate-900 {
+  color: rgb(var(--jx-text));
+}
+[data-theme='paper'] .text-slate-500,
+[data-theme='sage'] .text-slate-500,
+[data-theme='swiss'] .text-slate-500 {
+  color: rgb(var(--jx-text-muted));
+}
+[data-theme='paper'] .shadow-sm,
+[data-theme='sage'] .shadow-sm,
+[data-theme='swiss'] .shadow-sm,
+[data-theme='obsidian'] .shadow-sm {
+  box-shadow: var(--jx-shadow-card);
+}
+[data-theme='paper'] .rounded-2xl,
+[data-theme='sage'] .rounded-2xl,
+[data-theme='swiss'] .rounded-2xl,
+[data-theme='obsidian'] .rounded-2xl {
+  border-radius: var(--jx-radius-card);
+}
+
+/* Markdown & Obsidian 风格排版 */
+.markdown-body h1 {
+  color: rgb(var(--jx-text));
+  @apply text-2xl font-bold mt-4 mb-2;
+}
+.markdown-body h2 {
+  color: rgb(var(--jx-text));
+  border-color: rgb(var(--jx-border));
+  @apply text-xl font-semibold mt-4 mb-2 border-b pb-1;
+}
+.markdown-body h3 {
+  color: rgb(var(--jx-text));
+  @apply text-lg font-semibold mt-3 mb-1.5;
+}
+.markdown-body p {
+  @apply my-2 leading-relaxed;
+}
+.markdown-body ul {
+  @apply list-disc pl-6 my-2 space-y-1;
+}
+.markdown-body ol {
+  @apply list-decimal pl-6 my-2 space-y-1;
+}
+.markdown-body blockquote {
+  border-left: 4px solid rgb(var(--jx-accent));
+  background-color: rgb(var(--jx-accent-soft));
+  color: rgb(var(--jx-text));
+  @apply px-4 py-2 my-3 rounded-r-lg;
+}
+.markdown-body code {
+  background-color: rgb(var(--jx-surface-muted));
+  color: rgb(var(--jx-accent-ink));
+  @apply px-1.5 py-0.5 rounded text-sm font-mono;
+}
+.markdown-body pre {
+  @apply bg-slate-900 text-slate-100 p-4 rounded-xl overflow-x-auto my-3 text-sm;
+}
+.markdown-body pre code {
+  @apply bg-transparent text-inherit p-0;
+}
+.markdown-body table {
+  @apply w-full border-collapse my-3 text-sm;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid rgb(var(--jx-border));
+  @apply px-3 py-1.5 text-left;
+}
+.markdown-body th {
+  background-color: rgb(var(--jx-surface-muted));
+  @apply font-semibold;
+}

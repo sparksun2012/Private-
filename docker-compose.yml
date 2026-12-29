@@ -1,0 +1,26 @@
+services:
+  jixiu-elearning:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: jixiu-elearning
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - PORT=8000
+      - DATA_DIR=/app/data
+      - APP_PASSWORD=${APP_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-}
+      - DEFAULT_AI_BASE_URL=${DEFAULT_AI_BASE_URL:-}
+      - DEFAULT_AI_API_KEY=${DEFAULT_AI_API_KEY:-}
+      - DEFAULT_AI_MODEL=${DEFAULT_AI_MODEL:-}
+    volumes:
+      # 全量数据持久化目录（包含 SQLite 数据库、资料库、上传歌曲、自动生成的安全密钥）
+      - ./data:/app/data
+      # 若部署在家用 NAS，可取消注释以下两行直接挂载大体积资料库或音乐库：
+      # - /path/to/your/nas/books:/app/data/external_materials:ro
+      # - /path/to/your/nas/music:/app/data/music
+    extra_hosts:
+      # 支持容器内直接通过 http://host.docker.internal:11434 访问宿主机 Ollama
+      - "host.docker.internal:host-gateway"
