@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 from typing import Any, Optional
+from urllib.parse import quote
 
 import openpyxl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -20,7 +21,6 @@ from app.services.exporter import (
     build_markdown_download_headers,
     export_wrong_questions_markdown,
 )
-from urllib.parse import quote
 from app.services.fsrs_service import schedule_review
 from app.services.grader import grade_objective_question
 from app.services.parsers import (
@@ -48,6 +48,7 @@ class QuestionCreate(BaseModel):
     rubric: list[str] = Field(default_factory=list)
     difficulty: int = Field(default=2, ge=1, le=5)
     source: str = "手动录入"
+    source_material_id: Optional[int] = None
     node_id: Optional[int] = None
 
 
@@ -76,6 +77,8 @@ class QuickStartExamReq(BaseModel):
     mode: str = Field(default="practice", pattern="^(memorize|practice|exam)$")
     duration_sec: int = Field(default=3600, ge=60, le=14400)
     question_ids: list[int] = Field(default_factory=list)
+    node_id: Optional[int] = None
+    material_id: Optional[int] = None
     only_wrong: bool = False
     limit: int = Field(default=20, ge=1, le=150)
 
@@ -88,6 +91,12 @@ class SubmitAnswerItem(BaseModel):
 
 class SubmitAttemptReq(BaseModel):
     answers: list[SubmitAnswerItem]
+    use_ai_for_essay: bool = True
+    duration_sec: int = Field(default=0, ge=0, le=28800)
+
+
+class SingleQuestionCheckReq(BaseModel):
+    user_answer: Any = ""
     use_ai_for_essay: bool = True
 
 
@@ -103,7 +112,16 @@ def _deserialize_question(row: dict) -> dict:
     return d
 
 
-def _insert_question_batch(conn: Any, questions: list[dict], *, group_id: Optional[int], source: str, node_id: Optional[int]) -> list[int]:
+def _insert_question_batch(
+    conn: Any,
+    questions: list[dict],
+    *,
+    group_id: Optional[int],
+    source: str,
+    node_id: Optional[int],
+    source_material_id: Optional[int] = None,
+    valid_node_ids: Optional[set[int]] = None,
+) -> list[int]:
     now = utc_now_iso()
     created_ids: list[int] = []
     group_cache: dict[str, int] = {}
@@ -126,11 +144,22 @@ def _insert_question_batch(conn: Any, questions: list[dict], *, group_id: Option
                 local_group_id = g_cur.lastrowid
                 group_cache[g_title] = local_group_id
 
+        # 优先使用 AI 精准匹配的合法 node_id，其次回落到显式/兜底 node_id
+        item_node_id = item.get("node_id")
+        if item_node_id is not None:
+            try:
+                item_node_id = int(item_node_id)
+                if valid_node_ids is not None and item_node_id not in valid_node_ids:
+                    item_node_id = None
+            except (TypeError, ValueError):
+                item_node_id = None
+        final_node_id = item_node_id if item_node_id is not None else node_id
+
         q_cur = conn.execute(
             """
             INSERT INTO questions
-            (group_id, subject, q_type, stem, options_json, answer_json, analysis, rubric_json, difficulty, source, node_id, due_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (group_id, subject, q_type, stem, options_json, answer_json, analysis, rubric_json, difficulty, source, source_material_id, node_id, due_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 local_group_id,
@@ -143,13 +172,14 @@ def _insert_question_batch(conn: Any, questions: list[dict], *, group_id: Option
                 json.dumps(item.get("rubric") or [], ensure_ascii=False),
                 int(item.get("difficulty") or 2),
                 source,
-                item.get("node_id") if item.get("node_id") is not None else node_id,
+                source_material_id,
+                final_node_id,
                 now,
                 now,
                 now,
             ),
         )
-        created_ids.append(q_cur.lastrowid)
+        created_ids.append(int(q_cur.lastrowid))
     return created_ids
 
 
@@ -220,6 +250,7 @@ def list_questions(
     q_type: str = "",
     only_wrong: bool = False,
     node_id: Optional[int] = None,
+    material_id: Optional[int] = None,
     q: str = "",
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict:
@@ -236,6 +267,11 @@ def list_questions(
     if node_id is not None:
         clauses.append("q.node_id = ?")
         params.append(node_id)
+    if material_id is not None:
+        clauses.append(
+            "(q.source_material_id = ? OR q.node_id IN (SELECT id FROM knowledge_nodes WHERE source_material_id = ?))"
+        )
+        params.extend([material_id, material_id])
     if q.strip():
         like = f"%{q.strip()}%"
         clauses.append("(q.stem LIKE ? OR q.analysis LIKE ?)")
@@ -245,10 +281,15 @@ def list_questions(
     with get_db() as conn:
         rows = conn.execute(
             f"""
-            SELECT q.*, g.title AS group_title, g.material_text AS group_material_text, n.title AS node_title
+            SELECT q.*,
+                   g.title AS group_title,
+                   g.material_text AS group_material_text,
+                   n.title AS node_title,
+                   m.title AS source_material_title
             FROM questions q
             LEFT JOIN question_groups g ON q.group_id = g.id
             LEFT JOIN knowledge_nodes n ON q.node_id = n.id
+            LEFT JOIN materials m ON q.source_material_id = m.id
             {where_sql}
             ORDER BY q.id DESC
             LIMIT ?
@@ -256,9 +297,21 @@ def list_questions(
             (*params, limit),
         ).fetchall()
         subjects = conn.execute("SELECT DISTINCT subject FROM questions ORDER BY subject").fetchall()
+        filter_node_title = ""
+        filter_material_title = ""
+        if node_id is not None:
+            nr = conn.execute("SELECT title FROM knowledge_nodes WHERE id = ?", (node_id,)).fetchone()
+            if nr:
+                filter_node_title = nr["title"]
+        if material_id is not None:
+            mr = conn.execute("SELECT title FROM materials WHERE id = ?", (material_id,)).fetchone()
+            if mr:
+                filter_material_title = mr["title"]
     return {
         "items": [_deserialize_question(dict(r)) for r in rows],
         "subjects": [s["subject"] for s in subjects],
+        "filter_node_title": filter_node_title,
+        "filter_material_title": filter_material_title,
     }
 
 
@@ -282,6 +335,7 @@ def create_question(body: QuestionCreate) -> dict:
             group_id=body.group_id,
             source=body.source,
             node_id=body.node_id,
+            source_material_id=body.source_material_id,
         )
         row = conn.execute("SELECT * FROM questions WHERE id = ?", (ids[0],)).fetchone()
     return {"item": _deserialize_question(dict(row))}
@@ -315,22 +369,25 @@ async def import_questions_from_file(
     node_id: Optional[int] = Form(default=None),
     use_ai_fallback: bool = Form(default=True),
 ) -> dict:
-    """支持批量导入 Excel(.xlsx)、Word(.docx)、PDF、Markdown/TXT 真题试卷。"""
+    """支持批量导入 Excel(.xlsx)、Word(.docx)、PPT(.pptx)、PDF、Markdown/TXT 真题试卷。"""
     raw = await file.read()
     fname = file.filename or "exam.txt"
     if not raw:
         raise HTTPException(status_code=400, detail="导入文件为空")
 
-    if fname.lower().endswith(".xlsx"):
-        questions = parse_excel_questions(raw, default_subject=subject)
-    else:
-        _ftype, text_content, _meta = extract_text_from_file(raw, fname)
-        questions = parse_text_questions_heuristic(text_content, default_subject=subject)
-        if not questions and use_ai_fallback:
-            try:
-                questions = await ai_parse_raw_exam_text(text_content, subject=subject)
-            except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"常规格式未匹配，且 AI 辅助提取失败：{exc}") from exc
+    try:
+        if fname.lower().endswith(".xlsx"):
+            questions = parse_excel_questions(raw, default_subject=subject)
+        else:
+            _ftype, text_content, _meta = extract_text_from_file(raw, fname)
+            questions = parse_text_questions_heuristic(text_content, default_subject=subject)
+            if not questions and use_ai_fallback:
+                try:
+                    questions = await ai_parse_raw_exam_text(text_content, subject=subject)
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"常规格式未匹配，且 AI 辅助提取失败：{exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not questions:
         raise HTTPException(status_code=400, detail="未从文件中提取到有效题目，请检查排版或启用 AI 提取")
@@ -342,21 +399,72 @@ async def import_questions_from_file(
 
 @router.post("/questions/ai-generate")
 async def generate_questions_by_ai(body: AIGenerateQuestionReq) -> dict:
-    """基于学习资料正文、知识节点或粘贴文本，由 AI 智能出题（支持材料分屏题组）。"""
+    """基于学习资料正文、知识节点或粘贴文本，由 AI 智能出题并自动绑定知识节点与来源资料。"""
     text = body.source_text.strip()
     source_label = "AI出题"
+    effective_subject = body.subject.strip() or "综合"
+    fallback_node_id = body.node_id
+    effective_material_id = body.material_id
+    available_nodes: list[dict[str, Any]] = []
+
     with get_db() as conn:
         if body.material_id is not None:
-            mat = conn.execute("SELECT title, content_text FROM materials WHERE id = ?", (body.material_id,)).fetchone()
+            mat = conn.execute(
+                "SELECT id, title, subject, content_text, is_scanned FROM materials WHERE id = ?",
+                (body.material_id,),
+            ).fetchone()
             if not mat:
                 raise HTTPException(status_code=404, detail="关联资料不存在")
+            if not text and not (mat["content_text"] or "").strip():
+                if mat["is_scanned"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="该扫描版 PDF 尚未提取文字，请先在资料页点击「AI 视觉提取文字」后再出题",
+                    )
+                raise HTTPException(status_code=400, detail="该资料正文为空，无法出题")
             text = text or mat["content_text"]
             source_label = f"AI出题:{mat['title']}"
+            if effective_subject in ("综合", "默认专题") and mat["subject"]:
+                effective_subject = mat["subject"]
+
+            # 查询该资料下所有关联知识点，让 AI 精准匹配每题对应的 node_id，并自动兜底主节点
+            n_rows = conn.execute(
+                """
+                SELECT DISTINCT n.id, n.title
+                FROM knowledge_nodes n
+                WHERE n.source_material_id = ?
+                   OR n.id IN (
+                       SELECT target_node_id FROM knowledge_links
+                       WHERE source_type = 'material' AND source_id = ?
+                   )
+                ORDER BY n.id ASC
+                """,
+                (body.material_id, body.material_id),
+            ).fetchall()
+            available_nodes = [dict(r) for r in n_rows]
+            if fallback_node_id is None and available_nodes:
+                fallback_node_id = int(available_nodes[0]["id"])
+
         if body.node_id is not None and not text:
-            nd = conn.execute("SELECT title, summary FROM knowledge_nodes WHERE id = ?", (body.node_id,)).fetchone()
+            nd = conn.execute(
+                "SELECT id, title, subject, summary, source_material_id FROM knowledge_nodes WHERE id = ?",
+                (body.node_id,),
+            ).fetchone()
             if not nd:
                 raise HTTPException(status_code=404, detail="知识节点不存在")
-            text = f"知识点：{nd['title']}\n要点总结：{nd['summary']}"
+            if effective_subject in ("综合", "默认专题") and nd["subject"]:
+                effective_subject = nd["subject"]
+            if effective_material_id is None and nd["source_material_id"]:
+                effective_material_id = int(nd["source_material_id"])
+            # 若该节点关联了资料正文，带上部分资料正文以提升出题精准度
+            mat_snippet = ""
+            if nd["source_material_id"]:
+                m_row = conn.execute(
+                    "SELECT content_text FROM materials WHERE id = ?", (nd["source_material_id"],)
+                ).fetchone()
+                if m_row and m_row["content_text"]:
+                    mat_snippet = f"\n\n关联原文参考：\n{m_row['content_text'][:5000]}"
+            text = f"知识点：{nd['title']}\n要点总结：{nd['summary']}{mat_snippet}"
             source_label = f"AI出题:{nd['title']}"
 
     if not text:
@@ -365,15 +473,17 @@ async def generate_questions_by_ai(body: AIGenerateQuestionReq) -> dict:
     try:
         generated = await ai_generate_questions(
             source_text=text,
-            subject=body.subject,
+            subject=effective_subject,
             q_types=body.q_types,
             count=body.count,
             include_group=body.include_group,
+            available_nodes=available_nodes if body.node_id is None else None,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI 出题失败：{exc}") from exc
 
     saved_ids: list[int] = []
+    valid_ids = {int(n["id"]) for n in available_nodes} if available_nodes else None
     if body.save_directly:
         with get_db() as conn:
             g_id = None
@@ -385,30 +495,42 @@ async def generate_questions_by_ai(body: AIGenerateQuestionReq) -> dict:
                     INSERT INTO question_groups(subject, title, material_text, source, node_id, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (body.subject, g_title, m_text, source_label, body.node_id, utc_now_iso()),
+                    (effective_subject, g_title, m_text, source_label, fallback_node_id, utc_now_iso()),
                 )
                 g_id = g_cur.lastrowid
             q_list = generated.get("questions", [])
             for q in q_list:
-                q["subject"] = body.subject
+                q["subject"] = effective_subject
             saved_ids = _insert_question_batch(
-                conn, q_list, group_id=g_id, source=source_label, node_id=body.node_id
+                conn,
+                q_list,
+                group_id=g_id,
+                source=source_label,
+                node_id=fallback_node_id,
+                source_material_id=effective_material_id,
+                valid_node_ids=valid_ids,
             )
 
-    return {"generated": generated, "saved_ids": saved_ids}
+    return {
+        "generated": generated,
+        "saved_ids": saved_ids,
+        "bound_node_id": fallback_node_id,
+        "bound_material_id": effective_material_id,
+    }
 
 
 @router.post("/exams/quick-start")
 def quick_start_exam(body: QuickStartExamReq) -> dict:
-    """快速组卷并开启练习/背题/倒计时仿真模考会话，自动带上阅读材料分屏正文。"""
+    """快速组卷并开启练习/背题/倒计时仿真模考会话，支持按专题、知识节点或来源资料精准抽题。"""
     with get_db() as conn:
         if body.question_ids:
             placeholders = ",".join("?" for _ in body.question_ids)
             rows = conn.execute(
                 f"""
-                SELECT q.*, g.title AS group_title, g.material_text AS group_material_text
+                SELECT q.*, g.title AS group_title, g.material_text AS group_material_text, n.title AS node_title
                 FROM questions q
                 LEFT JOIN question_groups g ON q.group_id = g.id
+                LEFT JOIN knowledge_nodes n ON q.node_id = n.id
                 WHERE q.id IN ({placeholders})
                 """,
                 body.question_ids,
@@ -419,14 +541,23 @@ def quick_start_exam(body: QuickStartExamReq) -> dict:
             if body.subject.strip():
                 clauses.append("q.subject = ?")
                 params.append(body.subject.strip())
+            if body.node_id is not None:
+                clauses.append("q.node_id = ?")
+                params.append(body.node_id)
+            if body.material_id is not None:
+                clauses.append(
+                    "(q.source_material_id = ? OR q.node_id IN (SELECT id FROM knowledge_nodes WHERE source_material_id = ?))"
+                )
+                params.extend([body.material_id, body.material_id])
             if body.only_wrong:
                 clauses.append("q.wrong_count > 0")
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
                 f"""
-                SELECT q.*, g.title AS group_title, g.material_text AS group_material_text
+                SELECT q.*, g.title AS group_title, g.material_text AS group_material_text, n.title AS node_title
                 FROM questions q
                 LEFT JOIN question_groups g ON q.group_id = g.id
+                LEFT JOIN knowledge_nodes n ON q.node_id = n.id
                 {where_sql}
                 ORDER BY COALESCE(q.group_id, 999999), q.id ASC
                 LIMIT ?
@@ -435,7 +566,7 @@ def quick_start_exam(body: QuickStartExamReq) -> dict:
             ).fetchall()
 
         if not rows:
-            raise HTTPException(status_code=400, detail="当前筛选条件下没有可用题目，请先导入或 AI 生成题目")
+            raise HTTPException(status_code=400, detail="当前筛选条件下没有可用题目，请先导入或基于资料/考点 AI 出题")
 
         questions = [_deserialize_question(dict(r)) for r in rows]
         q_ids = [q["id"] for q in questions]
@@ -471,9 +602,137 @@ def quick_start_exam(body: QuickStartExamReq) -> dict:
     }
 
 
+@router.post("/questions/{question_id}/check")
+async def check_single_question(question_id: int, body: SingleQuestionCheckReq) -> dict:
+    """刷题即时核对单题接口：做一题立刻出解析、判分并实时更新错题本、FSRS 与知识节点掌握度。"""
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="题目不存在")
+        q = _deserialize_question(dict(row))
+
+    max_score = 10.0 if q["q_type"] == "essay" else 2.0
+    ai_feedback_str = ""
+    is_correct = False
+    score = 0.0
+
+    if q["q_type"] == "essay":
+        usr_text = str(body.user_answer or "").strip()
+        std_text = "；".join(str(x) for x in q["answer"])
+        if usr_text and body.use_ai_for_essay:
+            try:
+                ai_res = await ai_grade_essay(
+                    stem=q["stem"],
+                    standard_answer=std_text,
+                    rubric=q["rubric"],
+                    user_answer=usr_text,
+                    max_score=max_score,
+                )
+                score = float(ai_res["score"])
+                is_correct = score >= (max_score * 0.6)
+                ai_feedback_str = json.dumps(ai_res, ensure_ascii=False)
+            except Exception as exc:
+                ai_feedback_str = json.dumps(
+                    {"feedback": f"AI 批改超时或未配置，请对照参考答案自评（{exc}）"}, ensure_ascii=False
+                )
+        elif usr_text:
+            ai_feedback_str = json.dumps({"feedback": "已提交作答，请对照采分点自评"}, ensure_ascii=False)
+    else:
+        is_correct, score = grade_objective_question(q["q_type"], q["answer"], body.user_answer, max_score=max_score)
+
+    now = utc_now_iso()
+    rating = 3 if is_correct else 1
+    fsrs_res = schedule_review(q["fsrs_state"], rating)
+    wrong_delta = 0 if is_correct else 1
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE questions SET
+                attempt_count = attempt_count + 1,
+                wrong_count = wrong_count + ?,
+                fsrs_state = ?,
+                due_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (wrong_delta, fsrs_res["fsrs_state"], fsrs_res["due_at"], now, question_id),
+        )
+        conn.execute(
+            "INSERT INTO fsrs_review_logs(target_type, target_id, rating, reviewed_at) VALUES ('question', ?, ?, ?)",
+            (question_id, rating, now),
+        )
+        if q["node_id"]:
+            delta = 6 if is_correct else -8
+            conn.execute(
+                "UPDATE knowledge_nodes SET mastery = MAX(0, MIN(100, mastery + ?)), updated_at = ? WHERE id = ?",
+                (delta, now, q["node_id"]),
+            )
+
+    return {
+        "question_id": question_id,
+        "is_correct": is_correct,
+        "score": score,
+        "max_score": max_score,
+        "standard_answer": q["answer"],
+        "analysis": q["analysis"],
+        "ai_feedback": ai_feedback_str,
+        "next_due_at": fsrs_res["due_at"],
+    }
+
+
+@router.get("/attempts/{attempt_id}")
+def get_exam_attempt_detail(attempt_id: int) -> dict:
+    """回看历史交卷完整记录，包含逐题作答、标准答案、解析与 AI 主观踩分点评。"""
+    with get_db() as conn:
+        attempt = conn.execute("SELECT * FROM exam_attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if not attempt:
+            raise HTTPException(status_code=404, detail="考试记录不存在")
+        rows = conn.execute(
+            """
+            SELECT a.*, q.q_type, q.stem, q.options_json, q.answer_json, q.analysis, q.subject,
+                   n.title AS node_title
+            FROM attempt_answers a
+            JOIN questions q ON a.question_id = q.id
+            LEFT JOIN knowledge_nodes n ON q.node_id = n.id
+            WHERE a.attempt_id = ?
+            ORDER BY a.id ASC
+            """,
+            (attempt_id,),
+        ).fetchall()
+
+    results = []
+    for r in rows:
+        d = dict(r)
+        results.append(
+            {
+                "question_id": d["question_id"],
+                "q_type": d["q_type"],
+                "subject": d["subject"],
+                "node_title": d["node_title"],
+                "stem": d["stem"],
+                "options": json.loads(d["options_json"] or "[]"),
+                "standard_answer": json.loads(d["answer_json"] or "[]"),
+                "analysis": d["analysis"],
+                "user_answer": json.loads(d["user_answer_json"] or '""'),
+                "is_correct": bool(d["is_correct"]),
+                "score": d["score"],
+                "max_score": d["max_score"],
+                "ai_feedback": d["ai_feedback"],
+                "user_note": d["user_note"],
+            }
+        )
+
+    att = dict(attempt)
+    return {
+        "attempt": att,
+        "results": results,
+    }
+
+
 @router.post("/attempts/{attempt_id}/submit")
 async def submit_exam_attempt(attempt_id: int, body: SubmitAttemptReq) -> dict:
-    """整卷或练习交卷：客观题自动判分，主观题可选调用 AI 按采分点批改，错题自动回流知识树与 FSRS。"""
+    """整卷或练习交卷：自动判分、回流知识树与 FSRS，同时写入活跃热力图与学时日志。"""
     with get_db() as conn:
         attempt = conn.execute("SELECT * FROM exam_attempts WHERE id = ?", (attempt_id,)).fetchone()
         if not attempt:
@@ -516,7 +775,9 @@ async def submit_exam_attempt(attempt_id: int, body: SubmitAttemptReq) -> dict:
                     is_correct = score >= (max_score * 0.6)
                     ai_feedback_str = json.dumps(ai_res, ensure_ascii=False)
                 except Exception as exc:
-                    ai_feedback_str = json.dumps({"feedback": f"AI 暂未配置或批改超时，请对照参考答案自评（{exc}）"}, ensure_ascii=False)
+                    ai_feedback_str = json.dumps(
+                        {"feedback": f"AI 暂未配置或批改超时，请对照参考答案自评（{exc}）"}, ensure_ascii=False
+                    )
             elif usr_text:
                 ai_feedback_str = json.dumps({"feedback": "已提交主观作答，请对照采分点自评"}, ensure_ascii=False)
         else:
@@ -560,9 +821,9 @@ async def submit_exam_attempt(attempt_id: int, body: SubmitAttemptReq) -> dict:
                     res["user_note"],
                 ),
             )
-            # 错题自动统计并同步刷新 FSRS 调度及关联知识节点掌握度
             wrong_delta = 0 if res["is_correct"] else 1
-            fsrs_res = schedule_review(res["fsrs_state"], 3 if res["is_correct"] else 1)
+            rating = 3 if res["is_correct"] else 1
+            fsrs_res = schedule_review(res["fsrs_state"], rating)
             conn.execute(
                 """
                 UPDATE questions SET
@@ -575,8 +836,13 @@ async def submit_exam_attempt(attempt_id: int, body: SubmitAttemptReq) -> dict:
                 """,
                 (wrong_delta, fsrs_res["fsrs_state"], fsrs_res["due_at"], now, res["question_id"]),
             )
+            # 写入 FSRS 活跃日志，修复做题交卷不点亮首页 30 天热力图的 Bug
+            conn.execute(
+                "INSERT INTO fsrs_review_logs(target_type, target_id, rating, reviewed_at) VALUES ('question', ?, ?, ?)",
+                (res["question_id"], rating, now),
+            )
             if res["node_id"]:
-                delta = 5 if res["is_correct"] else -8
+                delta = 6 if res["is_correct"] else -8
                 conn.execute(
                     """
                     UPDATE knowledge_nodes
@@ -592,6 +858,21 @@ async def submit_exam_attempt(attempt_id: int, body: SubmitAttemptReq) -> dict:
             WHERE id = ?
             """,
             (now, round(total_obtained, 1), attempt_id),
+        )
+        # 记录本次刷题/模考学时与汇总
+        dur_sec = body.duration_sec if body.duration_sec > 0 else max(60, len(graded_results) * 45)
+        conn.execute(
+            """
+            INSERT INTO study_sessions(session_type, duration_sec, subject, ref_type, ref_id, summary, created_at)
+            VALUES ('exam', ?, ?, 'exam', ?, ?, ?)
+            """,
+            (
+                dur_sec,
+                attempt["title"],
+                attempt_id,
+                f"完成 {attempt['title']}（{round(total_obtained, 1)}/{attempt['total_score']}分）",
+                now,
+            ),
         )
 
     return {
@@ -643,6 +924,12 @@ def review_question(question_id: int, body: QuestionReviewReq) -> dict:
             "INSERT INTO fsrs_review_logs(target_type, target_id, rating, reviewed_at) VALUES ('question', ?, ?, ?)",
             (question_id, body.rating, now),
         )
+        if row["node_id"]:
+            delta = 6 if body.rating >= 3 else -6
+            conn.execute(
+                "UPDATE knowledge_nodes SET mastery = MAX(0, MIN(100, mastery + ?)), updated_at = ? WHERE id = ?",
+                (delta, now, row["node_id"]),
+            )
     return {"ok": True, "schedule": res}
 
 

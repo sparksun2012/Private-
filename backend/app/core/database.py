@@ -61,15 +61,17 @@ CREATE TABLE IF NOT EXISTS ai_providers (
 
 CREATE TABLE IF NOT EXISTS materials (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL DEFAULT '默认专题',
     title TEXT NOT NULL,
     file_name TEXT NOT NULL,
-    file_type TEXT NOT NULL, -- pdf | docx | md | txt
+    file_type TEXT NOT NULL, -- pdf | docx | pptx | xlsx | md | txt
     file_path TEXT NOT NULL DEFAULT '',
     file_size INTEGER NOT NULL DEFAULT 0,
     content_text TEXT NOT NULL DEFAULT '',
     outline_json TEXT NOT NULL DEFAULT '[]',
     tags_json TEXT NOT NULL DEFAULT '[]',
     source_type TEXT NOT NULL DEFAULT 'upload', -- upload | obsidian | external
+    is_scanned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -179,6 +181,7 @@ CREATE TABLE IF NOT EXISTS questions (
     rubric_json TEXT NOT NULL DEFAULT '[]',
     difficulty INTEGER NOT NULL DEFAULT 2,
     source TEXT NOT NULL DEFAULT '手动录入',
+    source_material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL,
     node_id INTEGER REFERENCES knowledge_nodes(id) ON DELETE SET NULL,
     fsrs_state TEXT NOT NULL DEFAULT '',
     due_at TEXT NOT NULL DEFAULT '',
@@ -235,6 +238,29 @@ CREATE TABLE IF NOT EXISTS fsrs_review_logs (
     reviewed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS study_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_type TEXT NOT NULL, -- pomodoro | vocab | exam | reading | review
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    subject TEXT NOT NULL DEFAULT '',
+    ref_type TEXT NOT NULL DEFAULT '', -- material | node | exam | vocab
+    ref_id INTEGER,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_study_sessions_created ON study_sessions(created_at);
+
+CREATE TABLE IF NOT EXISTS tutor_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key TEXT NOT NULL DEFAULT 'global',
+    role TEXT NOT NULL, -- user | assistant
+    content TEXT NOT NULL,
+    model_used TEXT NOT NULL DEFAULT '',
+    context_title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tutor_messages_session ON tutor_messages(session_key);
+
 CREATE TABLE IF NOT EXISTS playlists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -268,12 +294,32 @@ def init_db() -> None:
     with get_db() as conn:
         conn.executescript(SCHEMA_SQL)
 
-        # 向后兼容升级：为已有旧库 playlists 表补充 is_focus_default 列
+        # 向后兼容升级：为已有旧库 playlists / materials / questions 表补充新列
         pl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(playlists)").fetchall()}
         if "is_focus_default" not in pl_cols:
             conn.execute(
                 "ALTER TABLE playlists ADD COLUMN is_focus_default INTEGER NOT NULL DEFAULT 0"
             )
+        mat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(materials)").fetchall()}
+        if "subject" not in mat_cols:
+            conn.execute(
+                "ALTER TABLE materials ADD COLUMN subject TEXT NOT NULL DEFAULT '默认专题'"
+            )
+        if "is_scanned" not in mat_cols:
+            conn.execute(
+                "ALTER TABLE materials ADD COLUMN is_scanned INTEGER NOT NULL DEFAULT 0"
+            )
+        q_cols = {r["name"] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
+        if "source_material_id" not in q_cols:
+            conn.execute(
+                "ALTER TABLE questions ADD COLUMN source_material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_materials_subject ON materials(subject)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_questions_material ON questions(source_material_id)"
+        )
         has_focus = conn.execute(
             "SELECT COUNT(*) AS c FROM playlists WHERE is_focus_default = 1"
         ).fetchone()["c"]
@@ -296,12 +342,16 @@ def init_db() -> None:
                     ("password_hash", hash_password(settings.app_password_env), now),
                 )
 
-        # 初始化默认每日单词目标
+        # 初始化默认每日单词与学习督促目标
         defaults = {
             "vocab_target_new": "20",
             "vocab_target_review": "40",
             "pomodoro_focus_min": "25",
             "pomodoro_break_min": "5",
+            "daily_focus_target_min": "50",
+            "daily_question_target": "10",
+            "goal_title": "个人自主学习与备考冲刺",
+            "goal_deadline": "",
         }
         for k, v in defaults.items():
             conn.execute(

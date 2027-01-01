@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from typing import Any, Optional
@@ -100,8 +101,9 @@ async def call_raw_llm(
     messages: list[dict[str, str]],
     temperature: float = 0.3,
     timeout_sec: float = 90.0,
+    images: Optional[list[tuple[str, bytes]]] = None,
 ) -> str:
-    """统一执行 OpenAI 兼容 / Gemini 原生 / Ollama 接口调用。"""
+    """统一执行 OpenAI 兼容 / Gemini 原生 / Ollama 接口调用（可选附带多模态图像字节）。"""
     norm_url = _normalize_base_url(base_url)
     clean_model = re.split(r"[（(]", model_name)[0].strip()
 
@@ -111,9 +113,17 @@ async def call_raw_llm(
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
+            oa_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+            if images and oa_messages:
+                last_msg = oa_messages[-1]
+                parts: list[dict[str, Any]] = [{"type": "text", "text": str(last_msg.get("content", ""))}]
+                for mime, raw_img in images:
+                    b64 = base64.b64encode(raw_img).decode("ascii")
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                oa_messages[-1] = {"role": last_msg["role"], "content": parts}
             payload = {
                 "model": clean_model,
-                "messages": messages,
+                "messages": oa_messages,
                 "temperature": temperature,
             }
             resp = await client.post(endpoint, headers=headers, json=payload)
@@ -124,9 +134,12 @@ async def call_raw_llm(
 
         if provider_type == "ollama":
             endpoint = f"{norm_url}/api/chat"
+            ol_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+            if images and ol_messages:
+                ol_messages[-1]["images"] = [base64.b64encode(raw_img).decode("ascii") for _, raw_img in images]
             payload = {
                 "model": clean_model,
-                "messages": messages,
+                "messages": ol_messages,
                 "stream": False,
                 "options": {"temperature": temperature},
             }
@@ -139,12 +152,16 @@ async def call_raw_llm(
         if provider_type == "gemini":
             endpoint = f"{norm_url}/models/{clean_model}:generateContent"
             system_parts = [m["content"] for m in messages if m["role"] == "system"]
-            contents = []
+            contents: list[dict[str, Any]] = []
             for m in messages:
                 if m["role"] == "system":
                     continue
                 role = "model" if m["role"] == "assistant" else "user"
                 contents.append({"role": role, "parts": [{"text": m["content"]}]})
+            if images and contents:
+                for mime, raw_img in images:
+                    b64 = base64.b64encode(raw_img).decode("ascii")
+                    contents[-1]["parts"].append({"inlineData": {"mimeType": mime, "data": b64}})
 
             payload: dict[str, Any] = {
                 "contents": contents,
@@ -220,6 +237,8 @@ async def chat_with_router(
     scene: str = "general",
     provider_id: Optional[int] = None,
     temperature: float = 0.3,
+    images: Optional[list[tuple[str, bytes]]] = None,
+    timeout_sec: float = 90.0,
 ) -> tuple[str, str]:
     """按场景路由模型并在多模型配置时自动兜底重试，返回 (回答正文, 使用的模型名称)。"""
     primary = pick_provider(scene=scene, provider_id=provider_id)
@@ -246,6 +265,8 @@ async def chat_with_router(
                 model_name=provider["model_name"],
                 messages=messages,
                 temperature=temperature,
+                timeout_sec=timeout_sec,
+                images=images,
             )
             return reply, f"{provider['name']} ({provider['model_name']})"
         except Exception as exc:
@@ -254,6 +275,26 @@ async def chat_with_router(
 
     assert last_exc is not None
     raise RuntimeError(format_llm_error(last_exc)) from last_exc
+
+
+async def ai_ocr_pdf_pages(title: str, page_images: list[tuple[int, bytes]]) -> tuple[str, str]:
+    """利用已配置的多模态视觉模型（如 Gemini）按页精准识别扫描版 PDF 为结构化 Markdown。"""
+    page_nums = ", ".join(str(pno) for pno, _ in page_images)
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是精准的学术文档 OCR 排版助手。请逐页准确转录上传图片中的全部文字、标题层级、表格与数学公式（LaTeX）。"
+                "每页开头使用 `## 第 N 页` 作为标题，页间用 `---` 分隔。严禁编造图片中不存在的内容，只输出整理好的 Markdown 正文。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"文档标题：{title}\n本次上传页码依次为：第 {page_nums} 页。请逐页提取清晰文本。",
+        },
+    ]
+    imgs = [("image/png", raw) for _, raw in page_images]
+    return await chat_with_router(messages, scene="outline", temperature=0.1, images=imgs, timeout_sec=120.0)
 
 
 async def ai_outline_material(title: str, text: str) -> list[dict[str, Any]]:
@@ -291,8 +332,9 @@ async def ai_generate_questions(
     q_types: list[str],
     count: int = 5,
     include_group: bool = False,
+    available_nodes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """根据资料或知识点文本智能生成多题型或材料分屏题组。"""
+    """根据资料或知识点文本智能生成多题型或材料分屏题组，并自动绑定对应知识节点 ID。"""
     excerpt = source_text[:10000]
     q_types_str = ", ".join(q_types)
     group_hint = (
@@ -300,12 +342,19 @@ async def ai_generate_questions(
         if include_group
         else ""
     )
+    node_hint = ""
+    node_context = ""
+    if available_nodes:
+        node_lines = "\n".join(f"- id={n['id']}: {n['title']}" for n in available_nodes[:25])
+        node_hint = '每题请从提供的知识节点清单中挑选最匹配的一个，写入整数 "node_id"（不匹配可填 null）；'
+        node_context = f"\n\n可选知识节点清单（请为每道题匹配最相关的 node_id）：\n{node_lines}"
+
     messages = [
         {
             "role": "system",
             "content": (
                 "你是严谨的考研及职业资格考试命题专家。请根据给定材料生成高质量考题。"
-                f"{group_hint}"
+                f"{group_hint}{node_hint}"
                 "严格输出 JSON 对象，结构如下：\n"
                 '{"group_title": "材料题标题(无材料可为空字符串)", "material_text": "长材料正文(无则空)", '
                 '"questions": [{"q_type": "single|multiple|indefinite|judge|fill|essay", '
@@ -314,6 +363,7 @@ async def ai_generate_questions(
                 '"answer": ["A"], '
                 '"analysis": "详细解析与易错辨析", '
                 '"rubric": ["采分点1(主观题必填)", "采分点2"], '
+                '"node_id": null, '
                 '"difficulty": 2}]}\n'
                 "说明：判断题 options 给 A正确 / B错误，answer 给 [\"A\"] 或 [\"B\"]；"
                 "填空题和简答论述题 options 为 []，answer 给 [\"标准参考答案\"]。只输出 JSON。"
@@ -323,7 +373,7 @@ async def ai_generate_questions(
             "role": "user",
             "content": (
                 f"学科专题：{subject}\n要求题型：{q_types_str}\n题目数量：{count}\n"
-                f"是否材料题组：{include_group}\n\n参考知识材料：\n{excerpt}"
+                f"是否材料题组：{include_group}{node_context}\n\n参考知识材料：\n{excerpt}"
             ),
         },
     ]
@@ -448,5 +498,32 @@ async def ai_vocab_practice_grade(
     raw, model_used = await chat_with_router(messages, scene="vocab", temperature=0.25)
     parsed = extract_json_block(raw)
     parsed["score"] = max(0, min(100, int(parsed.get("score", 60))))
+    parsed["model_used"] = model_used
+    return parsed
+
+
+async def ai_generate_daily_review(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """根据今日学习进度、专注时长、错题与薄弱知识点生成每日 AI 督导简报。"""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是温柔但笃定、注重实效的个人学习督导教练。请基于用户的今日真实学习数据，"
+                "给出客观鼓励、直指薄弱环节的督促建议与明日可执行计划。"
+                "严格返回 JSON："
+                '{"headline": "一句话今日定调", "completion_comment": "今日达成点评", '
+                '"weak_advice": ["针对薄弱点或未完成项的具体建议1", "建议2"], '
+                '"tomorrow_steps": ["明日第1步（含预计耗时）", "明日第2步", "明日第3步"]}'
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"今日学习真实数据快照：\n{json.dumps(snapshot, ensure_ascii=False)}",
+        },
+    ]
+    raw, model_used = await chat_with_router(messages, scene="general", temperature=0.35)
+    parsed = extract_json_block(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("AI 未返回有效的督导简报结构")
     parsed["model_used"] = model_used
     return parsed

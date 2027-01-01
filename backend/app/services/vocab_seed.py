@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.core.database import get_db
+from app.services.vocab_seed_extra import EXTRA_CORE_VOCAB
 
 # 内置精简高频学术/考研核心词汇种子（开箱即用，零 AI 消耗毫秒查词；同时支持页面批量导入完整词书到 vocab_dict）
 BUILTIN_CORE_VOCAB: list[tuple[str, str, str, str, int]] = [
@@ -334,14 +335,15 @@ BUILTIN_CORE_VOCAB: list[tuple[str, str, str, str, int]] = [
 
 
 def seed_vocab_dict() -> int:
-    """幂等写入内置基础考研/核心学术词典，返回当前词典词条总数。"""
+    """幂等写入内置基础与扩充考研/四六级核心学术词典，返回当前词典词条总数。"""
+    all_entries = BUILTIN_CORE_VOCAB + EXTRA_CORE_VOCAB
     with get_db() as conn:
         conn.executemany(
             """
             INSERT OR IGNORE INTO vocab_dict(word, phonetic, meaning, tag, collins)
             VALUES (?, ?, ?, ?, ?)
             """,
-            BUILTIN_CORE_VOCAB,
+            all_entries,
         )
         total = conn.execute("SELECT COUNT(*) AS c FROM vocab_dict").fetchone()["c"]
     return int(total)

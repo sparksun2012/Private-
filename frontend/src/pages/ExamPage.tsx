@@ -1,21 +1,29 @@
-import React, { useCallback, useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  BookOpen,
   Bot,
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FileUp,
+  Network,
   Play,
   Plus,
   RotateCw,
   Sparkles,
   Trash2,
+  X,
   XCircle,
+  Zap,
 } from 'lucide-react'
 import { apiRequest, downloadFileWithAuth, QuestionItem } from '../api/client'
 import { MarkdownRenderer } from '../components/MarkdownRenderer'
+import { useToast } from '../contexts/ToastContext'
 import { useTutor } from '../contexts/TutorContext'
+
+const ACTIVE_EXAM_STORAGE_KEY = 'jixiu_active_exam_v1'
 
 const Q_TYPE_LABELS: Record<string, string> = {
   single: '单选',
@@ -39,8 +47,20 @@ interface GradedResult {
   ai_feedback: string
 }
 
+interface SingleCheckResult {
+  question_id: number
+  is_correct: boolean
+  score: number
+  max_score: number
+  standard_answer: string[]
+  analysis: string
+  ai_feedback: string
+}
+
 export function ExamPage() {
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const navigate = useNavigate()
+  const toast = useToast()
   const { openTutorWithContext } = useTutor()
 
   const [tab, setTab] = useState<'bank' | 'review' | 'arena'>('bank')
@@ -49,7 +69,8 @@ export function ExamPage() {
   const [filterSubject, setFilterSubject] = useState('')
   const [filterType, setFilterType] = useState('')
   const [onlyWrong, setOnlyWrong] = useState(false)
-  const [msg, setMsg] = useState('')
+  const [filterNodeTitle, setFilterNodeTitle] = useState('')
+  const [filterMaterialTitle, setFilterMaterialTitle] = useState('')
 
   // 录题/导题弹窗展开态
   const [panelMode, setPanelMode] = useState<'none' | 'import' | 'ai' | 'manual'>('none')
@@ -78,14 +99,17 @@ export function ExamPage() {
   const [reviewQueue, setReviewQueue] = useState<QuestionItem[]>([])
   const [showReviewAnswer, setShowReviewAnswer] = useState(false)
 
-  // 仿真考场状态
+  // 仿真考场 / 即时刷题状态（自动持久化至 sessionStorage，切页查资料不丢进度！）
   const [attemptId, setAttemptId] = useState<number | null>(null)
   const [examTitle, setExamTitle] = useState('')
   const [examMode, setExamMode] = useState<'practice' | 'exam'>('practice')
   const [arenaQuestions, setArenaQuestions] = useState<QuestionItem[]>([])
   const [curIdx, setCurIdx] = useState(0)
   const [userAnswers, setUserAnswers] = useState<Record<number, string | string[]>>({})
+  const [instantChecks, setInstantChecks] = useState<Record<number, SingleCheckResult>>({})
+  const [checkingSingle, setCheckingSingle] = useState(false)
   const [remainingSec, setRemainingSec] = useState(0)
+  const startedAtMsRef = useRef<number>(Date.now())
   const [gradedPayload, setGradedPayload] = useState<{
     obtained_score: number
     total_score: number
@@ -93,6 +117,55 @@ export function ExamPage() {
   } | null>(null)
 
   const nodeFilter = searchParams.get('node_id')
+  const materialFilter = searchParams.get('material_id')
+
+  // 首次挂载恢复未交卷的考场进度
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(ACTIVE_EXAM_STORAGE_KEY)
+      if (!raw) return
+      const saved = JSON.parse(raw)
+      if (saved?.attemptId && Array.isArray(saved.arenaQuestions) && saved.arenaQuestions.length > 0) {
+        setAttemptId(saved.attemptId)
+        setExamTitle(saved.examTitle || '恢复练习')
+        setExamMode(saved.examMode || 'practice')
+        setArenaQuestions(saved.arenaQuestions)
+        setCurIdx(saved.curIdx || 0)
+        setUserAnswers(saved.userAnswers || {})
+        setInstantChecks(saved.instantChecks || {})
+        setRemainingSec(saved.remainingSec || 0)
+        startedAtMsRef.current = saved.startedAtMs || Date.now()
+      }
+    } catch {
+      // ignore corrupted draft
+    }
+  }, [])
+
+  // 未交卷时自动同步进度到 sessionStorage
+  useEffect(() => {
+    if (!attemptId || arenaQuestions.length === 0 || gradedPayload) {
+      if (gradedPayload) sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY)
+      return
+    }
+    try {
+      sessionStorage.setItem(
+        ACTIVE_EXAM_STORAGE_KEY,
+        JSON.stringify({
+          attemptId,
+          examTitle,
+          examMode,
+          arenaQuestions,
+          curIdx,
+          userAnswers,
+          instantChecks,
+          remainingSec,
+          startedAtMs: startedAtMsRef.current,
+        }),
+      )
+    } catch {
+      // ignore storage quota
+    }
+  }, [attemptId, examTitle, examMode, arenaQuestions, curIdx, userAnswers, instantChecks, remainingSec, gradedPayload])
 
   const loadBank = useCallback(async () => {
     const params = new URLSearchParams()
@@ -100,12 +173,18 @@ export function ExamPage() {
     if (filterType) params.set('q_type', filterType)
     if (onlyWrong) params.set('only_wrong', 'true')
     if (nodeFilter) params.set('node_id', nodeFilter)
-    const res = await apiRequest<{ items: QuestionItem[]; subjects: string[] }>(
-      `/api/questions?${params.toString()}`,
-    )
+    if (materialFilter) params.set('material_id', materialFilter)
+    const res = await apiRequest<{
+      items: QuestionItem[]
+      subjects: string[]
+      filter_node_title: string
+      filter_material_title: string
+    }>(`/api/questions?${params.toString()}`)
     setQuestions(res.items)
     setSubjects(res.subjects)
-  }, [filterSubject, filterType, onlyWrong, nodeFilter])
+    setFilterNodeTitle(res.filter_node_title || '')
+    setFilterMaterialTitle(res.filter_material_title || '')
+  }, [filterSubject, filterType, onlyWrong, nodeFilter, materialFilter])
 
   const loadReviewQueue = useCallback(async () => {
     const res = await apiRequest<{ items: QuestionItem[] }>('/api/questions/review-queue')
@@ -113,9 +192,9 @@ export function ExamPage() {
   }, [])
 
   useEffect(() => {
-    loadBank().catch(() => {})
+    loadBank().catch((e) => toast.error(e instanceof Error ? e.message : '加载题库失败'))
     loadReviewQueue().catch(() => {})
-  }, [loadBank, loadReviewQueue])
+  }, [loadBank, loadReviewQueue, toast])
 
   // 模考倒计时
   useEffect(() => {
@@ -130,21 +209,22 @@ export function ExamPage() {
     const file = e.target.files?.[0]
     if (!file) return
     setBusy(true)
-    setMsg('')
     try {
       const fd = new FormData()
       fd.append('file', file)
       fd.append('subject', aiSubject || '真题导入')
+      if (nodeFilter) fd.append('node_id', nodeFilter)
       const res = await apiRequest<{ imported_count: number }>('/api/questions/import-file', {
         method: 'POST',
         body: fd,
       })
-      setMsg(`成功导入 ${res.imported_count} 道真题！`)
+      toast.success(`成功导入 ${res.imported_count} 道真题！`)
       setPanelMode('none')
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
       await loadBank()
       await loadReviewQueue()
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '导入失败')
+      toast.error(err instanceof Error ? err.message : '导入试卷失败')
     } finally {
       setBusy(false)
       e.target.value = ''
@@ -155,12 +235,13 @@ export function ExamPage() {
     e.preventDefault()
     if (!aiSourceText.trim() || busy) return
     setBusy(true)
-    setMsg('')
     try {
       const res = await apiRequest<{ saved_ids: number[] }>('/api/questions/ai-generate', {
         method: 'POST',
         body: JSON.stringify({
           source_text: aiSourceText,
+          node_id: nodeFilter ? Number(nodeFilter) : undefined,
+          material_id: materialFilter ? Number(materialFilter) : undefined,
           subject: aiSubject,
           q_types: aiQTypes,
           count: aiCount,
@@ -168,12 +249,39 @@ export function ExamPage() {
           save_directly: true,
         }),
       })
-      setMsg(`AI 已生成并入库 ${res.saved_ids.length} 道题目！`)
+      toast.success(`AI 已生成并入库 ${res.saved_ids.length} 道题目！`)
       setPanelMode('none')
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
       await loadBank()
       await loadReviewQueue()
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'AI 出题失败')
+      toast.error(err instanceof Error ? err.message : 'AI 出题失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleQuickGenForCurrentFilter = async () => {
+    if ((!nodeFilter && !materialFilter) || busy) return
+    setBusy(true)
+    try {
+      const res = await apiRequest<{ saved_ids: number[] }>('/api/questions/ai-generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          node_id: nodeFilter ? Number(nodeFilter) : undefined,
+          material_id: materialFilter ? Number(materialFilter) : undefined,
+          subject: filterSubject || '综合',
+          q_types: ['single', 'essay'],
+          count: 4,
+          save_directly: true,
+        }),
+      })
+      toast.success(`已为当前筛选主题智能补充 ${res.saved_ids.length} 道考题！`)
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+      await loadBank()
+      await loadReviewQueue()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'AI 补题失败')
     } finally {
       setBusy(false)
     }
@@ -182,53 +290,64 @@ export function ExamPage() {
   const handleManualCreate = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!mStem.trim()) return
-    const opts =
-      mType === 'judge'
-        ? [
-            { key: 'A', text: '正确' },
-            { key: 'B', text: '错误' },
-          ]
-        : ['single', 'multiple', 'indefinite'].includes(mType)
+    try {
+      const opts =
+        mType === 'judge'
           ? [
-              { key: 'A', text: mOptA },
-              { key: 'B', text: mOptB },
-              { key: 'C', text: mOptC },
-              { key: 'D', text: mOptD },
-            ].filter((o) => o.text.trim())
-          : []
+              { key: 'A', text: '正确' },
+              { key: 'B', text: '错误' },
+            ]
+          : ['single', 'multiple', 'indefinite'].includes(mType)
+            ? [
+                { key: 'A', text: mOptA },
+                { key: 'B', text: mOptB },
+                { key: 'C', text: mOptC },
+                { key: 'D', text: mOptD },
+              ].filter((o) => o.text.trim())
+            : []
 
-    const ansList =
-      mType === 'multiple' || mType === 'indefinite'
-        ? mAnswer.toUpperCase().match(/[A-F]/g) || [mAnswer]
-        : [mAnswer.trim()]
+      const ansList =
+        mType === 'multiple' || mType === 'indefinite'
+          ? mAnswer.toUpperCase().match(/[A-F]/g) || [mAnswer]
+          : [mAnswer.trim()]
 
-    await apiRequest('/api/questions', {
-      method: 'POST',
-      body: JSON.stringify({
-        subject: mSubject,
-        q_type: mType,
-        stem: mStem,
-        options: opts,
-        answer: ansList,
-        analysis: mAnalysis,
-        rubric: mRubric
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      }),
-    })
-    setMStem('')
-    setMAnalysis('')
-    setPanelMode('none')
-    setMsg('题目已保存到题库')
-    await loadBank()
-    await loadReviewQueue()
+      await apiRequest('/api/questions', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: mSubject,
+          q_type: mType,
+          stem: mStem,
+          options: opts,
+          answer: ansList,
+          analysis: mAnalysis,
+          node_id: nodeFilter ? Number(nodeFilter) : undefined,
+          source_material_id: materialFilter ? Number(materialFilter) : undefined,
+          rubric: mRubric
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      })
+      setMStem('')
+      setMAnalysis('')
+      setPanelMode('none')
+      toast.success('题目已保存到题库')
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+      await loadBank()
+      await loadReviewQueue()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存题目失败')
+    }
   }
 
   const startExamSession = async (mode: 'practice' | 'exam') => {
     setBusy(true)
-    setMsg('')
     try {
+      const scopeLabel = filterNodeTitle
+        ? `考点《${filterNodeTitle}》`
+        : filterMaterialTitle
+          ? `资料《${filterMaterialTitle}》`
+          : filterSubject || '全科'
       const res = await apiRequest<{
         attempt_id: number
         title: string
@@ -237,8 +356,10 @@ export function ExamPage() {
       }>('/api/exams/quick-start', {
         method: 'POST',
         body: JSON.stringify({
-          title: `${filterSubject || '全科'} · ${mode === 'exam' ? '仿真模考' : '专项练习'}`,
+          title: `${scopeLabel} · ${mode === 'exam' ? '仿真模考' : '即时刷题'}`,
           subject: filterSubject,
+          node_id: nodeFilter ? Number(nodeFilter) : undefined,
+          material_id: materialFilter ? Number(materialFilter) : undefined,
           mode,
           only_wrong: onlyWrong,
           duration_sec: 45 * 60,
@@ -251,13 +372,45 @@ export function ExamPage() {
       setArenaQuestions(res.questions)
       setCurIdx(0)
       setUserAnswers({})
+      setInstantChecks({})
       setRemainingSec(res.duration_sec)
+      startedAtMsRef.current = Date.now()
       setGradedPayload(null)
       setTab('arena')
+      toast.info(
+        mode === 'practice'
+          ? `已开启即时刷题（共 ${res.questions.length} 题，每题可直接核对答案，切页自动暂存进度）`
+          : `已开启仿真模考（共 ${res.questions.length} 题，倒计时开始！）`,
+      )
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '开启练习失败')
+      toast.error(err instanceof Error ? err.message : '开启练习失败')
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleCheckCurrentQuestion = async () => {
+    const q = arenaQuestions[curIdx]
+    if (!q || checkingSingle) return
+    const ans = userAnswers[q.id]
+    if (!ans || (Array.isArray(ans) && ans.length === 0) || (typeof ans === 'string' && !ans.trim())) {
+      toast.warning('请先作答本题再核对答案')
+      return
+    }
+    setCheckingSingle(true)
+    try {
+      const res = await apiRequest<SingleCheckResult>(`/api/questions/${q.id}/check`, {
+        method: 'POST',
+        body: JSON.stringify({ user_answer: ans, use_ai_for_essay: true }),
+      })
+      setInstantChecks((prev) => ({ ...prev, [q.id]: res }))
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+      if (res.is_correct) toast.success('回答正确！已同步提升对应考点掌握度')
+      else toast.warning('答错了，已自动记入错题队列并提醒巩固对应考点')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '核对答案失败')
+    } finally {
+      setCheckingSingle(false)
     }
   }
 
@@ -265,6 +418,7 @@ export function ExamPage() {
     if (!attemptId || busy) return
     setBusy(true)
     try {
+      const elapsedSec = Math.max(30, Math.round((Date.now() - startedAtMsRef.current) / 1000))
       const payloadAnswers = arenaQuestions.map((q) => ({
         question_id: q.id,
         user_answer: userAnswers[q.id] ?? '',
@@ -273,14 +427,21 @@ export function ExamPage() {
         `/api/attempts/${attemptId}/submit`,
         {
           method: 'POST',
-          body: JSON.stringify({ answers: payloadAnswers, use_ai_for_essay: true }),
+          body: JSON.stringify({
+            answers: payloadAnswers,
+            use_ai_for_essay: true,
+            duration_sec: elapsedSec,
+          }),
         },
       )
       setGradedPayload(res)
+      sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY)
+      toast.success(`交卷判分完成！总得分 ${res.obtained_score} / ${res.total_score} 分，已同步更新图谱掌握度与活跃热力图`)
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
       await loadBank()
       await loadReviewQueue()
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '交卷判分失败')
+      toast.error(err instanceof Error ? err.message : '交卷判分失败')
     } finally {
       setBusy(false)
     }
@@ -289,25 +450,31 @@ export function ExamPage() {
   const handleLookupWordFromMaterial = async () => {
     const sel = window.getSelection()?.toString().trim() || ''
     if (!/^[A-Za-z][A-Za-z\-']{1,35}$/.test(sel)) {
-      setMsg('请先在左侧阅读材料中划选一个英文单词')
+      toast.warning('请先在左侧阅读材料中划选一个英文单词')
       return
     }
-    const lookup = await apiRequest<{ exact: { word: string; phonetic: string; meaning: string } | null }>(
-      `/api/vocab/dict/lookup?word=${encodeURIComponent(sel)}`,
-    )
-    await apiRequest('/api/vocab/words', {
-      method: 'POST',
-      body: JSON.stringify({
-        word: sel,
-        phonetic: lookup.exact?.phonetic || '',
-        meaning: lookup.exact?.meaning || '',
-        source_tag: '考场阅读划词',
-      }),
-    })
-    setMsg(`已收藏生词「${sel}」(${lookup.exact?.meaning || '已记录'}) 到单词监督中心`)
+    try {
+      const lookup = await apiRequest<{ exact: { word: string; phonetic: string; meaning: string } | null }>(
+        `/api/vocab/dict/lookup?word=${encodeURIComponent(sel)}`,
+      )
+      await apiRequest('/api/vocab/words', {
+        method: 'POST',
+        body: JSON.stringify({
+          word: sel,
+          phonetic: lookup.exact?.phonetic || '',
+          meaning: lookup.exact?.meaning || '',
+          source_tag: '考场阅读划词',
+        }),
+      })
+      toast.success(`已收藏生词「${sel}」(${lookup.exact?.meaning || '已记录'}) 到单词监督中心`)
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '收藏生词失败')
+    }
   }
 
   const currentArenaQ = arenaQuestions[curIdx] || null
+  const currentInstant = currentArenaQ ? instantChecks[currentArenaQ.id] : null
   const currentReviewQ = reviewQueue[0] || null
 
   const toggleMultiChoice = (qId: number, letter: string) => {
@@ -322,7 +489,7 @@ export function ExamPage() {
         <div>
           <h2 className="text-xl font-bold text-slate-900">题库与仿真考场</h2>
           <p className="text-xs text-slate-500">
-            支持批量真题导入、阅读材料左右分屏答题、主观题 AI 按踩分点批改与 Obsidian 错题复盘导出
+            支持按知识节点/资料定向刷题、单题即时核对与倒计时模考、切页自动暂存进度及错题回流知识图谱
           </p>
         </div>
 
@@ -344,15 +511,43 @@ export function ExamPage() {
               onClick={() => setTab('arena')}
               className={`rounded-lg px-3 py-1.5 font-medium ${tab === 'arena' ? 'bg-brand-600 text-white' : 'text-brand-600'}`}
             >
-              当前考场
+              进行中考场 ({Object.keys(userAnswers).length}/{arenaQuestions.length})
             </button>
           )}
         </div>
       </div>
 
-      {msg && (
-        <div className="rounded-xl border border-brand-200 bg-brand-50 px-4 py-2 text-xs text-brand-800">
-          {msg}
+      {/* 定向节点/资料筛选状态醒目横幅 */}
+      {(nodeFilter || materialFilter) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-900">
+          <div className="flex flex-wrap items-center gap-2">
+            {nodeFilter ? <Network className="h-4 w-4 text-indigo-600" /> : <BookOpen className="h-4 w-4 text-indigo-600" />}
+            <span>
+              当前定向聚焦：
+              <strong className="ml-1">
+                {nodeFilter
+                  ? `知识点《${filterNodeTitle || `#${nodeFilter}`}》`
+                  : `学习资料《${filterMaterialTitle || `#${materialFilter}`}》`}
+              </strong>
+              （点击下方「即时刷题 / 仿真模考」将严格仅抽取该范围考题）
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              disabled={busy}
+              onClick={handleQuickGenForCurrentFilter}
+              className="rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {busy ? '出题中…' : '+ AI 为此范围补 4 题'}
+            </button>
+            <button
+              onClick={() => setSearchParams({}, { replace: true })}
+              className="inline-flex items-center gap-0.5 font-medium text-indigo-700 hover:underline"
+            >
+              <X className="h-3.5 w-3.5" />
+              清除定向筛选
+            </button>
+          </div>
         </div>
       )}
 
@@ -427,15 +622,15 @@ export function ExamPage() {
                 className="flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 font-medium hover:bg-slate-50"
               >
                 <Download className="h-3.5 w-3.5" />
-                导出错题集.md
+                导出错题集
               </button>
               <button
                 onClick={() => startExamSession('practice')}
                 disabled={busy}
                 className="flex items-center gap-1 rounded-xl bg-brand-600 px-3.5 py-2 font-medium text-white hover:bg-brand-700"
               >
-                <Play className="h-3.5 w-3.5" />
-                开始练习
+                <Zap className="h-3.5 w-3.5" />
+                即时刷题
               </button>
               <button
                 onClick={() => startExamSession('exam')}
@@ -451,10 +646,10 @@ export function ExamPage() {
           {panelMode === 'import' && (
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <h4 className="mb-2 text-sm font-semibold text-slate-900">
-                批量导入真题（Excel .xlsx / Word .docx / PDF / Markdown / TXT）
+                批量导入真题（Excel .xlsx / Word .docx / PPT .pptx / PDF / Markdown / TXT）
               </h4>
               <p className="mb-3 text-xs text-slate-500">
-                Excel 表头支持：题型、题干、A、B、C、D、答案、解析、专题；文本/PDF/Word 若格式不规整会自动启用 AI 兜底提取。
+                Excel 表头支持：题型、题干、A、B、C、D、答案、解析、专题；文本/PDF/Word/PPTX 若格式不规整会自动启用 AI 兜底提取。
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <input
@@ -467,7 +662,7 @@ export function ExamPage() {
                   {busy ? '正在解析导入…' : '选择试卷文件上传'}
                   <input
                     type="file"
-                    accept=".xlsx,.docx,.pdf,.md,.txt"
+                    accept=".xlsx,.docx,.pptx,.pdf,.md,.txt"
                     onChange={handleImportFile}
                     className="hidden"
                   />
@@ -548,7 +743,7 @@ export function ExamPage() {
           )}
 
           {panelMode === 'manual' && (
-            <form onSubmit={handleManualCreate} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
+            <form onSubmit={handleManualCreate} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-sm">
               <div className="flex flex-wrap gap-2">
                 <input
                   value={mSubject}
@@ -611,7 +806,7 @@ export function ExamPage() {
             </form>
           )}
 
-          {/* 题目列表 */}
+          {/* 题目列表（展示知识节点与来源资料直达徽章） */}
           <div className="space-y-3">
             {questions.length === 0 ? (
               <div className="rounded-2xl border border-slate-200 bg-white py-16 text-center text-sm text-slate-400">
@@ -626,8 +821,26 @@ export function ExamPage() {
                         {Q_TYPE_LABELS[q.q_type] || q.q_type}
                       </span>
                       <span className="rounded bg-slate-100 px-2 py-0.5 text-slate-600">{q.subject}</span>
+                      {q.node_id && q.node_title && (
+                        <button
+                          onClick={() => navigate(`/library?tab=graph&node=${q.node_id}`)}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-emerald-700 hover:bg-emerald-100"
+                        >
+                          <Network className="h-3 w-3" />
+                          [[{q.node_title}]]
+                        </button>
+                      )}
+                      {q.source_material_id && (
+                        <button
+                          onClick={() => navigate(`/library?material=${q.source_material_id}`)}
+                          className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-0.5 text-indigo-700 hover:bg-indigo-100"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          {q.source_material_title || `资料 #${q.source_material_id}`}
+                        </button>
+                      )}
                       {q.group_title && (
-                        <span className="rounded bg-indigo-50 px-2 py-0.5 text-indigo-700">
+                        <span className="rounded bg-amber-50 px-2 py-0.5 text-amber-700">
                           材料：{q.group_title}
                         </span>
                       )}
@@ -639,7 +852,10 @@ export function ExamPage() {
                     </div>
                     <button
                       onClick={async () => {
+                        if (!window.confirm('确定删除这道题目吗？')) return
                         await apiRequest(`/api/questions/${q.id}`, { method: 'DELETE' })
+                        toast.info('已删除题目')
+                        window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
                         loadBank()
                       }}
                       className="text-slate-400 hover:text-rose-600"
@@ -665,10 +881,17 @@ export function ExamPage() {
             </div>
           ) : (
             <div className="space-y-4">
-              <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>
-                  {currentReviewQ.subject} · {Q_TYPE_LABELS[currentReviewQ.q_type]}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <div className="flex items-center gap-2">
+                  <span>
+                    {currentReviewQ.subject} · {Q_TYPE_LABELS[currentReviewQ.q_type]}
+                  </span>
+                  {currentReviewQ.node_title && (
+                    <span className="rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                      考点：{currentReviewQ.node_title}
+                    </span>
+                  )}
+                </div>
                 <span>队列剩余 {reviewQueue.length} 题</span>
               </div>
               {currentReviewQ.group_material_text && (
@@ -704,7 +927,7 @@ export function ExamPage() {
                       {currentReviewQ.analysis || '暂无额外解析'}
                     </p>
                   </div>
-                  <div className="grid grid-cols-4 gap-2 text-xs font-medium">
+                  <div className="grid grid-cols-2 gap-2 text-xs font-medium sm:grid-cols-4">
                     {[
                       [1, '1. 不会重来', 'border-rose-200 bg-rose-50 text-rose-700'],
                       [2, '2. 较模糊', 'border-amber-200 bg-amber-50 text-amber-700'],
@@ -719,6 +942,7 @@ export function ExamPage() {
                             body: JSON.stringify({ rating: rate }),
                           })
                           setShowReviewAnswer(false)
+                          window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
                           loadReviewQueue()
                         }}
                         className={`rounded-xl border py-2.5 ${cls}`}
@@ -734,12 +958,15 @@ export function ExamPage() {
         </div>
       )}
 
-      {/* Tab 3: 沉浸考场（支持长材料左右分屏） */}
+      {/* Tab 3: 沉浸考场（支持即时单题核对 + 仿真模考 + 自动暂存防丢进度） */}
       {tab === 'arena' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-3 shadow-sm">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <span className="font-bold text-slate-900">{examTitle}</span>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                {examMode === 'practice' ? '即时刷题模式' : '仿真模考模式'}
+              </span>
               {examMode === 'exam' && !gradedPayload && (
                 <span className="flex items-center gap-1 rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700">
                   <Clock className="h-3.5 w-3.5" />
@@ -749,28 +976,35 @@ export function ExamPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {arenaQuestions.map((q, idx) => (
-                <button
-                  key={q.id}
-                  onClick={() => setCurIdx(idx)}
-                  className={`h-7 w-7 rounded-lg text-xs font-medium ${
-                    idx === curIdx
-                      ? 'bg-brand-600 text-white'
+              {arenaQuestions.map((q, idx) => {
+                const chk = instantChecks[q.id]
+                const btnCls =
+                  idx === curIdx
+                    ? 'bg-brand-600 text-white'
+                    : chk
+                      ? chk.is_correct
+                        ? 'bg-emerald-500 text-white'
+                        : 'bg-rose-500 text-white'
                       : userAnswers[q.id]
                         ? 'bg-emerald-100 text-emerald-800'
                         : 'bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  {idx + 1}
-                </button>
-              ))}
+                return (
+                  <button
+                    key={q.id}
+                    onClick={() => setCurIdx(idx)}
+                    className={`h-7 w-7 rounded-lg text-xs font-medium ${btnCls}`}
+                  >
+                    {idx + 1}
+                  </button>
+                )
+              })}
               {!gradedPayload && (
                 <button
                   onClick={handleSubmitAttempt}
                   disabled={busy}
                   className="ml-2 rounded-xl bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
                 >
-                  {busy ? 'AI 阅卷批改中…' : '交卷判分'}
+                  {busy ? 'AI 阅卷批改中…' : '整卷交卷存档'}
                 </button>
               )}
             </div>
@@ -802,15 +1036,28 @@ export function ExamPage() {
                   currentArenaQ.group_material_text ? 'lg:col-span-6' : 'mx-auto w-full max-w-3xl'
                 }`}
               >
-                <div className="mb-3 flex items-center justify-between text-xs text-slate-500">
-                  <span>
-                    第 {curIdx + 1} / {arenaQuestions.length} 题 · {Q_TYPE_LABELS[currentArenaQ.q_type]}
-                  </span>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <div className="flex items-center gap-2">
+                    <span>
+                      第 {curIdx + 1} / {arenaQuestions.length} 题 · {Q_TYPE_LABELS[currentArenaQ.q_type]}
+                    </span>
+                    {currentArenaQ.node_title && (
+                      <span className="rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                        考点：{currentArenaQ.node_title}
+                      </span>
+                    )}
+                  </div>
                   <button
                     onClick={() =>
                       openTutorWithContext(
                         `考题 #${currentArenaQ.id}`,
                         `${currentArenaQ.group_material_text || ''}\n\n题干：${currentArenaQ.stem}`,
+                        {
+                          sessionKey: `question:${currentArenaQ.id}`,
+                          nodeId: currentArenaQ.node_id,
+                          materialId: currentArenaQ.source_material_id,
+                          subject: currentArenaQ.subject,
+                        },
                       )
                     }
                     className="flex items-center gap-1 text-brand-600 hover:underline"
@@ -878,13 +1125,59 @@ export function ExamPage() {
                       rows={6}
                       value={String(userAnswers[currentArenaQ.id] || '')}
                       onChange={(e) => setUserAnswers({ ...userAnswers, [currentArenaQ.id]: e.target.value })}
-                      placeholder="请输入简答、论述、翻译或写作作答（交卷后将调用 AI 按采分点批改）…"
+                      placeholder="请输入简答、论述、翻译或写作作答（可立即核对本题或整卷交卷由 AI 批改）…"
                       className="w-full rounded-xl border border-slate-200 px-4 py-2.5 text-sm"
                     />
                   )}
                 </div>
 
-                <div className="mt-6 flex justify-between text-xs">
+                {/* 即时刷题模式：单题立即核对结果展示 */}
+                {currentInstant && (
+                  <div
+                    className={`mt-4 rounded-xl border p-4 text-xs ${
+                      currentInstant.is_correct
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                        : 'border-rose-200 bg-rose-50 text-rose-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-bold">
+                      {currentInstant.is_correct ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                      ) : (
+                        <XCircle className="h-4 w-4 text-rose-600" />
+                      )}
+                      <span>
+                        {currentInstant.is_correct ? '回答正确！' : '回答有误'} · 得分 {currentInstant.score} /{' '}
+                        {currentInstant.max_score}
+                      </span>
+                    </div>
+                    <div className="mt-1.5">
+                      <strong>标准答案：</strong>
+                      {currentInstant.standard_answer.join('、')}
+                    </div>
+                    {currentInstant.analysis && (
+                      <div className="mt-1 whitespace-pre-wrap text-slate-700">解析：{currentInstant.analysis}</div>
+                    )}
+                    {currentInstant.ai_feedback && (() => {
+                      try {
+                        const obj = JSON.parse(currentInstant.ai_feedback)
+                        return (
+                          <div className="mt-2 border-t border-slate-200/70 pt-2 text-indigo-800">
+                            {obj.hit_points?.length > 0 && <div>命中要点：{obj.hit_points.join('；')}</div>}
+                            {obj.missing_points?.length > 0 && (
+                              <div className="text-rose-700">遗漏要点：{obj.missing_points.join('；')}</div>
+                            )}
+                            {obj.feedback && <div>AI 点评：{obj.feedback}</div>}
+                          </div>
+                        )
+                      } catch {
+                        return <div className="mt-1">{currentInstant.ai_feedback}</div>
+                      }
+                    })()}
+                  </div>
+                )}
+
+                <div className="mt-6 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <button
                     disabled={curIdx === 0}
                     onClick={() => setCurIdx((i) => Math.max(0, i - 1))}
@@ -892,6 +1185,18 @@ export function ExamPage() {
                   >
                     上一题
                   </button>
+
+                  {examMode === 'practice' && (
+                    <button
+                      disabled={checkingSingle}
+                      onClick={handleCheckCurrentQuestion}
+                      className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      {checkingSingle ? '核对中…' : '立即核对本题'}
+                    </button>
+                  )}
+
                   <button
                     disabled={curIdx >= arenaQuestions.length - 1}
                     onClick={() => setCurIdx((i) => Math.min(arenaQuestions.length - 1, i + 1))}
@@ -913,7 +1218,7 @@ export function ExamPage() {
                     交卷完成！总得分：{gradedPayload.obtained_score} / {gradedPayload.total_score}
                   </h3>
                   <p className="text-xs text-emerald-700">
-                    错题已自动更新至错题库并调整知识节点掌握度与 FSRS 下次复习时间
+                    错题已自动回流知识节点刷新掌握度，并写入今日学习足迹与活跃热力图
                   </p>
                 </div>
                 <button
@@ -956,6 +1261,7 @@ export function ExamPage() {
                           openTutorWithContext(
                             `错题复盘 #${r.question_id}`,
                             `题干：${r.stem}\n标准答案：${r.standard_answer.join('、')}\n我的答案：${JSON.stringify(r.user_answer)}\n原解析：${r.analysis}`,
+                            { sessionKey: `question:${r.question_id}` },
                           )
                         }
                         className="text-brand-600 hover:underline"
@@ -964,7 +1270,7 @@ export function ExamPage() {
                       </button>
                     </div>
                     <MarkdownRenderer content={r.stem} />
-                    <div className="mt-3 rounded-xl bg-slate-50 p-3 text-xs space-y-1">
+                    <div className="mt-3 space-y-1 rounded-xl bg-slate-50 p-3 text-xs">
                       <div>
                         <span className="font-semibold">你的作答：</span>
                         {Array.isArray(r.user_answer) ? r.user_answer.join('、') : String(r.user_answer || '未作答')}

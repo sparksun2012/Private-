@@ -5,6 +5,7 @@ import io
 import json
 import re
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -15,8 +16,11 @@ from app.core.database import get_db, utc_now_iso
 from app.core.security import require_auth
 from app.services.ai_router import ai_vocab_practice_grade, ai_vocab_practice_generate
 from app.services.fsrs_service import schedule_review
+from app.services.parsers import decode_text_bytes, detect_binary_magic, is_binary_bytes
 
 router = APIRouter(prefix="/api/vocab", tags=["vocab"], dependencies=[Depends(require_auth)])
+
+VALID_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z\s\-'.]{0,58}[A-Za-z.]?$")
 
 
 class WordCreate(BaseModel):
@@ -57,8 +61,23 @@ class PracticeGradeRequest(BaseModel):
     user_answer: str = Field(..., min_length=1)
 
 
+class SeedFromDictRequest(BaseModel):
+    tag_filter: str = ""  # 如 "考研/CET4"、"考研/CET6" 或 "" 表示全部内置高频词
+    limit: int = Field(default=100, ge=10, le=2000)
+    source_tag: str = "内置考研核心词"
+
+
 def _today_str() -> str:
     return date.today().isoformat()
+
+
+def _is_valid_vocab_word(word: str) -> bool:
+    clean = word.strip()
+    if not clean or len(clean) > 60:
+        return False
+    if any(ord(ch) < 32 for ch in clean):
+        return False
+    return bool(VALID_WORD_RE.match(clean))
 
 
 def _bump_daily_log(conn, *, new_delta: int = 0, review_delta: int = 0, practice_delta: int = 0) -> None:
@@ -114,31 +133,48 @@ def list_words(
     q: str = "",
     mastery_level: str = "",
     source_tag: str = "",
-    limit: int = Query(default=100, ge=1, le=500),
+    material_id: Optional[int] = None,
+    limit: int = Query(default=60, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> dict:
     clauses = []
     params: list = []
     if q.strip():
         like = f"%{q.strip()}%"
-        clauses.append("(word LIKE ? OR meaning LIKE ?)")
+        clauses.append("(w.word LIKE ? OR w.meaning LIKE ?)")
         params.extend([like, like])
     if mastery_level.strip():
-        clauses.append("mastery_level = ?")
+        clauses.append("w.mastery_level = ?")
         params.append(mastery_level.strip())
     if source_tag.strip():
-        clauses.append("source_tag = ?")
+        clauses.append("w.source_tag = ?")
         params.append(source_tag.strip())
+    if material_id is not None:
+        clauses.append("w.material_id = ?")
+        params.append(material_id)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_db() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM vocab_words w {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM vocab_words {where_sql} ORDER BY id DESC LIMIT ?",
-            (*params, limit),
+            f"""
+            SELECT w.*, m.title AS material_title
+            FROM vocab_words w
+            LEFT JOIN materials m ON w.material_id = m.id
+            {where_sql}
+            ORDER BY w.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
         ).fetchall()
-        sources = conn.execute("SELECT DISTINCT source_tag FROM vocab_words ORDER BY source_tag").fetchall()
+        sources = conn.execute(
+            "SELECT source_tag, COUNT(*) AS cnt FROM vocab_words GROUP BY source_tag ORDER BY cnt DESC"
+        ).fetchall()
     return {
+        "total": int(total),
         "items": [dict(r) for r in rows],
         "sources": [s["source_tag"] for s in sources],
+        "source_counts": [{"source_tag": s["source_tag"], "count": int(s["cnt"])} for s in sources],
     }
 
 
@@ -146,6 +182,8 @@ def list_words(
 def add_word(body: WordCreate) -> dict:
     """添加单词到个人词库；若未填释义且离线词典存在，则自动补全音标与释义。"""
     clean = body.word.strip()
+    if not _is_valid_vocab_word(clean):
+        raise HTTPException(status_code=400, detail="请输入合法的英文单词或短语（仅含英文字母、空格、连字符或撇号）")
     now = utc_now_iso()
     phonetic = body.phonetic.strip()
     meaning = body.meaning.strip()
@@ -171,10 +209,19 @@ def add_word(body: WordCreate) -> dict:
                     meaning = COALESCE(NULLIF(?, ''), meaning),
                     example_en = COALESCE(NULLIF(?, ''), example_en),
                     example_zh = COALESCE(NULLIF(?, ''), example_zh),
+                    material_id = COALESCE(material_id, ?),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (phonetic, meaning, body.example_en.strip(), body.example_zh.strip(), now, existing["id"]),
+                (
+                    phonetic,
+                    meaning,
+                    body.example_en.strip(),
+                    body.example_zh.strip(),
+                    body.material_id,
+                    now,
+                    existing["id"],
+                ),
             )
             row = conn.execute("SELECT * FROM vocab_words WHERE id = ?", (existing["id"],)).fetchone()
             return {"item": dict(row), "created": False}
@@ -202,6 +249,62 @@ def add_word(body: WordCreate) -> dict:
     return {"item": dict(row), "created": True}
 
 
+@router.post("/words/seed-from-dict")
+def seed_words_from_dict(body: SeedFromDictRequest) -> dict:
+    """一键将内置离线考研/四六级高频词书导入个人词库，彻底解决冷启动空白问题。"""
+    now = utc_now_iso()
+    tag_filter = body.tag_filter.strip()
+    source_tag = body.source_tag.strip() or (tag_filter or "内置考研核心词")
+
+    with get_db() as conn:
+        if tag_filter:
+            dict_rows = conn.execute(
+                """
+                SELECT word, phonetic, meaning FROM vocab_dict
+                WHERE tag LIKE ?
+                ORDER BY collins DESC, word ASC
+                LIMIT ?
+                """,
+                (f"%{tag_filter}%", body.limit),
+            ).fetchall()
+        else:
+            dict_rows = conn.execute(
+                """
+                SELECT word, phonetic, meaning FROM vocab_dict
+                ORDER BY collins DESC, word ASC
+                LIMIT ?
+                """,
+                (body.limit,),
+            ).fetchall()
+
+        imported = 0
+        for d in dict_rows:
+            res = conn.execute(
+                """
+                INSERT OR IGNORE INTO vocab_words
+                (word, phonetic, meaning, source_tag, mastery_level, due_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'new', ?, ?, ?)
+                """,
+                (d["word"], d["phonetic"], d["meaning"], source_tag, now, now, now),
+            )
+            if res.rowcount > 0:
+                imported += 1
+
+    return {
+        "imported_count": imported,
+        "candidates": len(dict_rows),
+        "source_tag": source_tag,
+    }
+
+
+@router.delete("/words/by-source")
+def delete_words_by_source(source_tag: str = Query(..., min_length=1)) -> dict:
+    """按来源标签一键批量清空误导或已毕业词书。"""
+    with get_db() as conn:
+        res = conn.execute("DELETE FROM vocab_words WHERE source_tag = ?", (source_tag.strip(),))
+    return {"ok": True, "deleted_count": int(res.rowcount)}
+
+
 @router.delete("/words/{word_id}")
 def delete_word(word_id: int) -> dict:
     with get_db() as conn:
@@ -213,17 +316,36 @@ def delete_word(word_id: int) -> dict:
 async def import_vocab_file(
     file: UploadFile = File(...),
     source_tag: str = Form(default="导入词书"),
-    also_add_to_dict: bool = Form(default=True),
+    also_add_to_dict: bool = Form(default=False),
 ) -> dict:
-    """支持上传 CSV / TXT 词书或生词清单批量入库（自动对齐内置离线词典释义）。"""
-    raw = (await file.read()).decode("utf-8-sig", errors="replace")
-    if not raw.strip():
+    """支持上传纯文本 CSV / TXT 词书批量入库，严防 PPT/PDF/ZIP 等二进制文件误传污染。"""
+    raw_bytes = await file.read()
+    if not raw_bytes:
         raise HTTPException(status_code=400, detail="上传词书文件为空")
 
-    fname = (file.filename or "").lower()
-    entries: list[tuple[str, str, str]] = []
+    fname = file.filename or "vocab.txt"
+    suffix = Path(fname).suffix.lower()
+    if suffix not in (".csv", ".txt"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"词书导入仅支持 .csv 或 .txt 纯文本文件（检测到「{suffix or '未知格式'}」）。如要上传课件/文档资料（PDF/PPTX/Word），请前往「资料与知识图谱」页面！",
+        )
 
-    if fname.endswith(".csv"):
+    magic = detect_binary_magic(raw_bytes)
+    if magic is not None or is_binary_bytes(raw_bytes):
+        raise HTTPException(
+            status_code=400,
+            detail="检测到上传文件为二进制格式（如 PPTX/ZIP/PDF/Office 文件），已拦截导入以防污染词库。请下载 CSV 模板或上传标准纯文本词表。",
+        )
+
+    raw = decode_text_bytes(raw_bytes)
+    if not raw.strip():
+        raise HTTPException(status_code=400, detail="上传词书文件无有效文本")
+
+    entries: list[tuple[str, str, str]] = []
+    skipped_invalid = 0
+
+    if suffix == ".csv":
         reader = csv.DictReader(io.StringIO(raw))
         fieldnames = [f.strip().lstrip("\ufeff").lower() for f in (reader.fieldnames or [])]
         if fieldnames and any(k in fieldnames for k in ("word", "单词")):
@@ -232,16 +354,20 @@ async def import_vocab_file(
                 w = norm.get("word") or norm.get("单词") or ""
                 ph = norm.get("phonetic") or norm.get("音标") or ""
                 m = norm.get("meaning") or norm.get("translation") or norm.get("释义") or ""
-                if w:
+                if _is_valid_vocab_word(w):
                     entries.append((w, ph, m))
+                elif w:
+                    skipped_invalid += 1
         else:
             for row in csv.reader(io.StringIO(raw)):
                 if row and row[0].strip():
                     w = row[0].strip()
                     m = row[1].strip() if len(row) > 1 else ""
-                    entries.append((w, "", m))
+                    if _is_valid_vocab_word(w):
+                        entries.append((w, "", m))
+                    else:
+                        skipped_invalid += 1
     else:
-        # TXT 按行解析：支持 "word\tmeaning" 或 "word  meaning" 或纯单词每行一个
         for line in raw.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
@@ -249,8 +375,16 @@ async def import_vocab_file(
             parts = re.split(r"[\t|]+|\s{2,}", line, maxsplit=1)
             w = parts[0].strip()
             m = parts[1].strip() if len(parts) > 1 else ""
-            if w:
+            if _is_valid_vocab_word(w):
                 entries.append((w, "", m))
+            else:
+                skipped_invalid += 1
+
+    if not entries:
+        raise HTTPException(
+            status_code=400,
+            detail="未在文件中解析到合法的英文单词，请确认每行开头为英文单词或使用标准 CSV 模板",
+        )
 
     now = utc_now_iso()
     imported = 0
@@ -264,7 +398,7 @@ async def import_vocab_file(
                     ph = ph or d["phonetic"]
                     m = m or d["meaning"]
 
-            if also_add_to_dict and m:
+            if also_add_to_dict and m and _is_valid_vocab_word(w):
                 conn.execute(
                     "INSERT OR IGNORE INTO vocab_dict(word, phonetic, meaning, tag, collins) VALUES (?, ?, ?, ?, 1)",
                     (w, ph, m, source_tag),
@@ -281,29 +415,56 @@ async def import_vocab_file(
             if res.rowcount > 0:
                 imported += 1
 
-    return {"imported_count": imported, "total_parsed": len(entries)}
+    return {
+        "imported_count": imported,
+        "total_parsed": len(entries),
+        "skipped_invalid": skipped_invalid,
+    }
 
 
 @router.get("/review-queue")
-def get_vocab_review_queue(limit: int = Query(default=25, ge=1, le=100)) -> dict:
-    """获取当前待学新词 + 到期 FSRS 复习词队列。"""
+def get_vocab_review_queue(
+    limit: int = Query(default=25, ge=1, le=100),
+    material_id: Optional[int] = None,
+    source_tag: str = "",
+) -> dict:
+    """获取当前待学新词 + 到期 FSRS 复习词队列（支持按资料或词书来源定向背诵）。"""
     now = utc_now_iso()
+    extra_clauses = []
+    extra_params: list = []
+    if material_id is not None:
+        extra_clauses.append("w.material_id = ?")
+        extra_params.append(material_id)
+    if source_tag.strip():
+        extra_clauses.append("w.source_tag = ?")
+        extra_params.append(source_tag.strip())
+    extra_sql = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
     with get_db() as conn:
         due_rows = conn.execute(
-            """
-            SELECT * FROM vocab_words
-            WHERE mastery_level != 'new' AND (due_at = '' OR due_at <= ?)
-            ORDER BY due_at ASC
+            f"""
+            SELECT w.*, m.title AS material_title
+            FROM vocab_words w
+            LEFT JOIN materials m ON w.material_id = m.id
+            WHERE w.mastery_level != 'new' AND (w.due_at = '' OR w.due_at <= ?) {extra_sql}
+            ORDER BY w.due_at ASC
             LIMIT ?
             """,
-            (now, limit),
+            (now, *extra_params, limit),
         ).fetchall()
         remain = max(0, limit - len(due_rows))
         new_rows = []
         if remain > 0:
             new_rows = conn.execute(
-                "SELECT * FROM vocab_words WHERE mastery_level = 'new' ORDER BY id ASC LIMIT ?",
-                (remain,),
+                f"""
+                SELECT w.*, m.title AS material_title
+                FROM vocab_words w
+                LEFT JOIN materials m ON w.material_id = m.id
+                WHERE w.mastery_level = 'new' {extra_sql}
+                ORDER BY w.id ASC
+                LIMIT ?
+                """,
+                (*extra_params, remain),
             ).fetchall()
     return {
         "due_items": [dict(r) for r in due_rows],
@@ -396,7 +557,6 @@ def get_vocab_stats() -> dict:
         }
     )
 
-    # 计算连续打卡天数
     history_map = {r["log_date"]: dict(r) for r in history_rows}
     streak = 0
     cursor = date.today()
@@ -506,7 +666,10 @@ async def generate_vocab_practice(body: PracticeGenerateRequest) -> dict:
                 (body.limit,),
             ).fetchall()
     if len(rows) < 2:
-        raise HTTPException(status_code=400, detail="个人词库至少需要 2 个单词才能生成语境应用练习")
+        raise HTTPException(
+            status_code=400,
+            detail="个人词库至少需要 2 个单词才能生成语境应用练习。可先点击「一键导入内置高频词」开始！",
+        )
     try:
         result = await ai_vocab_practice_generate([dict(r) for r in rows])
         return result
@@ -537,6 +700,13 @@ async def grade_vocab_practice(body: PracticeGradeRequest) -> dict:
                 feedback["score"],
                 now,
             ),
+        )
+        conn.execute(
+            """
+            INSERT INTO study_sessions(session_type, duration_sec, subject, ref_type, summary, created_at)
+            VALUES ('vocab', 300, '英语词汇', 'vocab', ?, ?)
+            """,
+            (f"AI 语境造句实战得分 {feedback['score']}", now),
         )
         _bump_daily_log(conn, practice_delta=1)
     return feedback

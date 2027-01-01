@@ -1,6 +1,7 @@
-import { useState } from 'react'
-import { Bot, Send, Sparkles, Trash2, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { BookmarkPlus, BookPlus, Bot, Network, Send, Sparkles, Trash2, X } from 'lucide-react'
 import { apiRequest } from '../api/client'
+import { useToast } from '../contexts/ToastContext'
 import { useTutor } from '../contexts/TutorContext'
 import { MarkdownRenderer } from './MarkdownRenderer'
 
@@ -17,11 +18,31 @@ const QUICK_PROMPTS = [
 ]
 
 export function AITutorDrawer() {
-  const { open, setOpen, contextTitle, contextText, clearContext } = useTutor()
+  const { open, setOpen, contextTitle, contextText, sessionKey, contextMeta, clearContext } = useTutor()
+  const toast = useToast()
   const [messages, setMessages] = useState<ChatMsg[]>([])
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
   const [err, setErr] = useState('')
+
+  // 每次打开抽屉或切换上下文会话时自动加载持久化历史
+  useEffect(() => {
+    if (!open) return
+    apiRequest<{ items: Array<{ role: 'user' | 'assistant'; content: string; model_used: string }> }>(
+      `/api/ai/tutor/history?session_key=${encodeURIComponent(sessionKey)}`,
+    )
+      .then((res) => {
+        setMessages(
+          res.items.map((m) => ({
+            role: m.role,
+            content: m.content,
+            modelUsed: m.model_used || undefined,
+          })),
+        )
+      })
+      .catch(() => {})
+  }, [open, sessionKey])
 
   if (!open) return null
 
@@ -39,16 +60,104 @@ export function AITutorDrawer() {
       const res = await apiRequest<{ reply: string; model_used: string }>('/api/ai/tutor', {
         method: 'POST',
         body: JSON.stringify({
-          messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+          messages: nextHistory.slice(-16).map((m) => ({ role: m.role, content: m.content })),
           context_title: contextTitle,
           context_text: contextText,
+          session_key: sessionKey,
         }),
       })
       setMessages([...nextHistory, { role: 'assistant', content: res.reply, modelUsed: res.model_used }])
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '调用 AI 助教失败')
+      const msg = e instanceof Error ? e.message : '调用 AI 助教失败'
+      setErr(msg)
+      toast.error(msg)
     } finally {
       setSending(false)
+    }
+  }
+
+  const handleClearHistory = async () => {
+    setMessages([])
+    try {
+      await apiRequest(`/api/ai/tutor/history?session_key=${encodeURIComponent(sessionKey)}`, {
+        method: 'DELETE',
+      })
+      toast.info('已清空当前会话历史')
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleSaveAsNote = async (replyText: string) => {
+    if (actionBusy) return
+    setActionBusy(true)
+    try {
+      await apiRequest('/api/notes', {
+        method: 'POST',
+        body: JSON.stringify({
+          material_id: contextMeta.materialId ?? null,
+          node_id: contextMeta.nodeId ?? null,
+          title: `AI 助教精析：${(contextTitle || '学习答疑').slice(0, 40)}`,
+          content_md: replyText,
+          page_ref: 'AI助教沉淀',
+        }),
+      })
+      toast.success('已沉淀到随手学习摘录！')
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '保存摘录失败')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleSaveAsNode = async (replyText: string) => {
+    if (actionBusy) return
+    const defaultTitle = (contextTitle || replyText.split('\n')[0].replace(/^#+\s*/, '')).slice(0, 40)
+    const nodeTitle = window.prompt('请输入知识节点名称（可直接作为 Obsidian [[双链]]）：', defaultTitle)
+    if (!nodeTitle || !nodeTitle.trim()) return
+    setActionBusy(true)
+    try {
+      await apiRequest('/api/knowledge/nodes', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: contextMeta.subject || 'AI助教沉淀',
+          title: nodeTitle.trim(),
+          summary: replyText.slice(0, 300),
+          source_material_id: contextMeta.materialId ?? null,
+        }),
+      })
+      toast.success(`已新建知识节点 [[${nodeTitle.trim()}]]`)
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '创建节点失败')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleGenerateQuizFromReply = async (replyText: string) => {
+    if (actionBusy) return
+    setActionBusy(true)
+    try {
+      const res = await apiRequest<{ saved_ids: number[] }>('/api/questions/ai-generate', {
+        method: 'POST',
+        body: JSON.stringify({
+          material_id: contextMeta.materialId ?? null,
+          node_id: contextMeta.nodeId ?? null,
+          source_text: replyText.slice(0, 6000),
+          subject: contextMeta.subject || '综合',
+          q_types: ['single', 'essay'],
+          count: 3,
+          save_directly: true,
+        }),
+      })
+      toast.success(`已基于此讲解生成 ${res.saved_ids.length} 道考题并写入题库！`)
+      window.dispatchEvent(new CustomEvent('jixiu:study-updated'))
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '生成考题失败')
+    } finally {
+      setActionBusy(false)
     }
   }
 
@@ -61,14 +170,14 @@ export function AITutorDrawer() {
           </div>
           <div>
             <h3 className="text-sm font-semibold text-slate-900">随身 AI 学习助教</h3>
-            <p className="text-xs text-slate-500">支持免费云端模型与 Ollama 自动路由</p>
+            <p className="text-xs text-slate-500">对话自动持久化 · 讲解可一键沉淀笔记/节点/考题</p>
           </div>
         </div>
         <div className="flex items-center gap-1">
           <button
-            onClick={() => setMessages([])}
+            onClick={handleClearHistory}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-            title="清空对话"
+            title="清空当前会话历史"
           >
             <Trash2 className="h-4 w-4" />
           </button>
@@ -119,7 +228,7 @@ export function AITutorDrawer() {
             className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
           >
             <div
-              className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-sm ${
+              className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-sm ${
                 m.role === 'user'
                   ? 'bg-brand-600 text-white'
                   : 'border border-slate-200 bg-slate-50 text-slate-800'
@@ -131,8 +240,37 @@ export function AITutorDrawer() {
                 <MarkdownRenderer content={m.content} />
               )}
             </div>
-            {m.modelUsed && (
-              <span className="mt-1 px-1 text-[11px] text-slate-400">来自 {m.modelUsed}</span>
+            {m.role === 'assistant' && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 px-1 text-[11px]">
+                {m.modelUsed && <span className="text-slate-400">来自 {m.modelUsed}</span>}
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => handleSaveAsNote(m.content)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-600 hover:border-brand-300 hover:text-brand-700"
+                >
+                  <BookmarkPlus className="h-3 w-3" />
+                  存为摘录
+                </button>
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => handleSaveAsNode(m.content)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                >
+                  <Network className="h-3 w-3" />
+                  建知识节点
+                </button>
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => handleGenerateQuizFromReply(m.content)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-600 hover:border-emerald-300 hover:text-emerald-700"
+                >
+                  <BookPlus className="h-3 w-3" />
+                  据此出题
+                </button>
+              </div>
             )}
           </div>
         ))}

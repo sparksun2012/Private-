@@ -46,6 +46,7 @@ class TutorRequest(BaseModel):
     messages: list[TutorMessage]
     context_title: str = ""
     context_text: str = ""
+    session_key: str = "global"
     provider_id: Optional[int] = None
 
 
@@ -203,9 +204,35 @@ async def test_provider(provider_id: int) -> dict:
     return {"ok": ok, "message": msg}
 
 
+@router.get("/tutor/history")
+def get_tutor_history(session_key: str = "global", limit: int = 50) -> dict:
+    """加载指定上下文会话的持久化 AI 助教历史消息。"""
+    key = session_key.strip() or "global"
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, session_key, role, content, model_used, context_title, created_at
+            FROM tutor_messages
+            WHERE session_key = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (key, min(max(limit, 1), 200)),
+        ).fetchall()
+    return {"items": [dict(r) for r in reversed(rows)]}
+
+
+@router.delete("/tutor/history")
+def clear_tutor_history(session_key: str = "global") -> dict:
+    key = session_key.strip() or "global"
+    with get_db() as conn:
+        conn.execute("DELETE FROM tutor_messages WHERE session_key = ?", (key,))
+    return {"ok": True}
+
+
 @router.post("/tutor")
 async def ai_tutor_chat(body: TutorRequest) -> dict:
-    """随身 AI 助教对话接口，自动携带当前学习资料、题目或单词上下文。"""
+    """随身 AI 助教对话接口，自动携带当前学习资料、题目或单词上下文并持久化对话记录。"""
     system_prompt = (
         "你是「霁岫 E-Learning 工作台」的专属 AI 学习助教。请用简洁清晰的简体中文辅导用户，"
         "擅长苏格拉底式启发、考研英语/政治/专业课与法考逻辑拆解、以及结合 Obsidian 知识网络建立关联。"
@@ -221,6 +248,27 @@ async def ai_tutor_chat(body: TutorRequest) -> dict:
         reply, model_used = await chat_with_router(
             msgs, scene="general", provider_id=body.provider_id, temperature=0.4
         )
-        return {"reply": reply, "model_used": model_used}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI 助教调用失败：{format_llm_error(exc)}") from exc
+
+    # 持久化本轮最新提问与回复，刷新页面不丢失
+    now = utc_now_iso()
+    skey = body.session_key.strip() or "global"
+    last_user = next((m.content for m in reversed(body.messages) if m.role == "user"), "")
+    with get_db() as conn:
+        if last_user:
+            conn.execute(
+                """
+                INSERT INTO tutor_messages(session_key, role, content, model_used, context_title, created_at)
+                VALUES (?, 'user', ?, '', ?, ?)
+                """,
+                (skey, last_user, body.context_title, now),
+            )
+        conn.execute(
+            """
+            INSERT INTO tutor_messages(session_key, role, content, model_used, context_title, created_at)
+            VALUES (?, 'assistant', ?, ?, ?, ?)
+            """,
+            (skey, reply, model_used, body.context_title, now),
+        )
+    return {"reply": reply, "model_used": model_used}

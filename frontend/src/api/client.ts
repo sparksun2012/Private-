@@ -78,6 +78,43 @@ export function buildStreamUrl(trackId: number): string {
   return `/api/music/tracks/${trackId}/stream?token=${encodeURIComponent(token)}`
 }
 
+export function buildMaterialRawUrl(materialId: number, download = false): string {
+  const token = getStoredToken()
+  return `/api/materials/${materialId}/raw?token=${encodeURIComponent(token)}${download ? '&download=1' : ''}`
+}
+
+export function downloadTextAsFile(content: string, filename: string): void {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export interface AppSettings {
+  vocab_target_new: number
+  vocab_target_review: number
+  pomodoro_focus_min: number
+  pomodoro_break_min: number
+  daily_focus_target_min: number
+  daily_question_target: number
+  goal_title: string
+  goal_deadline: string
+}
+
+export interface NavBadges {
+  vocab_pending: number
+  exam_due: number
+  weak_nodes: number
+  today_focus_min: number
+  goal_title: string
+  days_left: number | null
+}
+
 export interface AIProviderItem {
   id: number
   name: string
@@ -105,13 +142,19 @@ export interface AIPreset {
 
 export interface MaterialSummary {
   id: number
+  subject: string
   title: string
   file_name: string
   file_type: string
   file_size: number
   tags: string[]
   source_type: string
+  is_scanned?: boolean
+  has_raw_file?: boolean
   text_length: number
+  vocab_count?: number
+  node_count?: number
+  question_count?: number
   created_at: string
   updated_at: string
 }
@@ -126,6 +169,8 @@ export interface KnowledgeNode {
   source_material_id: number | null
   source_obsidian_file: string
   tags: string[]
+  q_count?: number
+  wrong_count?: number
 }
 
 export interface VocabWord {
@@ -136,6 +181,8 @@ export interface VocabWord {
   example_en: string
   example_zh: string
   source_tag: string
+  material_id?: number | null
+  material_title?: string | null
   mastery_level: 'new' | 'learning' | 'review' | 'mastered'
   due_at: string
   reps: number
@@ -153,6 +200,8 @@ export interface QuestionItem {
   group_title?: string | null
   group_material_text?: string | null
   node_title?: string | null
+  source_material_id?: number | null
+  source_material_title?: string | null
   subject: string
   q_type: 'single' | 'multiple' | 'indefinite' | 'judge' | 'fill' | 'essay'
   stem: string

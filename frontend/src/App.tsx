@@ -3,6 +3,7 @@ import { Layout } from './components/Layout'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { MusicProvider } from './contexts/MusicContext'
 import { ThemeProvider } from './contexts/ThemeContext'
+import { ToastProvider } from './contexts/ToastContext'
 import { TutorProvider } from './contexts/TutorContext'
 import { DashboardPage } from './pages/DashboardPage'
 import { ExamPage } from './pages/ExamPage'
@@ -44,13 +45,15 @@ export function App() {
   return (
     <BrowserRouter>
       <ThemeProvider>
-        <AuthProvider>
-          <MusicProvider>
-            <TutorProvider>
-              <AppRoutes />
-            </TutorProvider>
-          </MusicProvider>
-        </AuthProvider>
+        <ToastProvider>
+          <AuthProvider>
+            <MusicProvider>
+              <TutorProvider>
+                <AppRoutes />
+              </TutorProvider>
+            </MusicProvider>
+          </AuthProvider>
+        </ToastProvider>
       </ThemeProvider>
     </BrowserRouter>
   )
